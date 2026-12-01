@@ -18,7 +18,7 @@ jobs:
   installer:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Get WinFsp (bundled in the installer, and needed to build)
         shell: pwsh
         run: |
@@ -46,7 +46,7 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { throw "couldn't install Inno Setup" } }
           & $iscc /Qp "/DAppVersion=$env:VERSION" "/DWinFspMsi=$env:WINFSP_MSI" installer\docdrop.iss
           if ($LASTEXITCODE) { throw "installer build failed" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: docdrop-${{ env.VERSION }}-setup
           path: target/installer/*.exe
