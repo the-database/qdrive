@@ -294,6 +294,23 @@ impl Docs {
         Ok(out)
     }
 
+    /// Every folder under `dir`, recursively, as paths relative to Documents, sorted.
+    pub async fn dirs(&mut self, dir: &str) -> Result<Vec<String>> {
+        let mut out = vec![];
+        let mut stack = vec![dir.trim_matches('/').to_string()];
+        while let Some(d) = stack.pop() {
+            for e in self.list(&d).await? {
+                if e.is_dir {
+                    let p = join(&d, &e.name);
+                    out.push(p.clone());
+                    stack.push(p);
+                }
+            }
+        }
+        out.sort_by_key(|s| s.to_lowercase());
+        Ok(out)
+    }
+
     /// Creates a folder and any missing parents. Fine if it already exists.
     pub async fn mkdir_all(&mut self, dir: &str) -> Result<()> {
         let mut cur = String::new();

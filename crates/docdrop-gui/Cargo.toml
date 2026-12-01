@@ -1,0 +1,18 @@
+[package]
+name = "docdrop-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "docdrop-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+docdrop-core.workspace = true
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "persistence", "accesskit"] }
+rfd = "0.17.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
