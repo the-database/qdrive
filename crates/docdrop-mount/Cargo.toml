@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "docdrop-mount"
 path = "src/main.rs"
+
+[[bin]]
+name = "docdrop-tray"
+path = "src/tray/main.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -15,3 +22,12 @@ docdrop-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winfsp_wrs = "0.4.1"
+tray-icon = "0.27.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,217 @@
+//! The watcher thread: every couple of seconds it asks Apple's device service which devices are
+//! connected, mounts new ones and unmounts ones that went away. Mounting and unmounting happen
+//! only here; the tray just shows what it reports.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use docdrop_core::DeviceEntry;
+use docdrop_mount::{Device, Link, Mount};
+
+use crate::settings::Settings;
+
+const POLL: Duration = Duration::from_secs(2);
+/// After a device fails to mount, wait this long before trying it again.
+const RETRY: Duration = Duration::from_secs(5);
+
+pub enum Cmd {
+    Settings(Settings),
+    StartService,
+    Quit,
+}
+
+/// One connected device, as the tray shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dev {
+    pub label: String,
+    pub drive: Option<char>,
+    pub wifi: bool,
+    /// Why it isn't mounted.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Starting,
+    /// Apple's device service isn't answering.
+    NoService,
+    /// Connected devices (none: nothing plugged in).
+    Devices(Vec<Dev>),
+}
+
+/// Starts the watcher. `wake` runs after each status is sent, to nudge the tray.
+pub fn spawn(
+    settings: Settings,
+    start_service: bool,
+    status: Sender<Status>,
+    wake: impl Fn() + Send + 'static,
+) -> (Sender<Cmd>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    if start_service {
+        let _ = tx.send(Cmd::StartService);
+    }
+    let h = std::thread::Builder::new()
+        .name("watch".into())
+        .spawn(move || run(settings, rx, status, wake))
+        .expect("couldn't start the watcher thread");
+    (tx, h)
+}
+
+struct Failed {
+    at: Instant,
+    label: String,
+    msg: String,
+}
+
+fn link_ok(link: Link, d: &DeviceEntry) -> bool {
+    match link {
+        Link::Auto => d.usb || d.wifi.is_some(),
+        Link::Usb => d.usb,
+        Link::Wifi => d.wifi.is_some(),
+    }
+}
+
+/// A short reason for the menu; the log gets the whole error.
+fn reason(e: &anyhow::Error) -> String {
+    let s = format!("{e:#}");
+    let low = s.to_lowercase();
+    if low.contains("password") || low.contains("pair") || low.contains("trust") || low.contains("hostid") {
+        return "unlock it and tap Trust".into();
+    }
+    if low.contains("drive") && low.contains("in use") {
+        return s;
+    }
+    let first = e.to_string();
+    if first.chars().count() > 70 { format!("{}…", first.chars().take(70).collect::<String>()) } else { first }
+}
+
+fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: impl Fn()) {
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return crate::log(&format!("couldn't start the watcher: {e}")),
+    };
+    let mut mounts: HashMap<String, Mount> = HashMap::new();
+    let mut failed: HashMap<String, Failed> = HashMap::new();
+    let mut last: Option<Status> = None;
+    let mut first = true;
+
+    loop {
+        let cmd = if first { rx.try_recv().map_err(|_| RecvTimeoutError::Timeout) } else { rx.recv_timeout(POLL) };
+        first = false;
+        match cmd {
+            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Cmd::Settings(s)) => {
+                let remount = s.link != settings.link || s.app != settings.app || s.drive != settings.drive;
+                settings = s;
+                if remount && !mounts.is_empty() {
+                    crate::log("settings changed: remounting");
+                    for (_, m) in mounts.drain() {
+                        m.stop();
+                    }
+                }
+                failed.clear();
+            }
+            Ok(Cmd::StartService) => {
+                if !rt.block_on(docdrop_core::service_running()) {
+                    crate::log("starting Apple Devices");
+                    send(&status, &wake, &mut last, Status::Starting);
+                    if let Err(e) = rt.block_on(docdrop_core::ensure_service(true)) {
+                        crate::log(&format!("couldn't start Apple Devices: {e:#}"));
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let devs = match rt.block_on(docdrop_core::devices()) {
+            Ok(d) => d,
+            Err(_) => {
+                if !mounts.is_empty() {
+                    crate::log("Apple's device service stopped: unmounting");
+                    mounts.clear();
+                }
+                send(&status, &wake, &mut last, Status::NoService);
+                continue;
+            }
+        };
+
+        // Unmount devices whose connection went away (or that the settings no longer allow).
+        mounts.retain(|udid, m| {
+            let keep = devs.iter().any(|d| {
+                &d.udid == udid
+                    && if m.via_wifi { d.wifi.is_some() && settings.link != Link::Usb } else { d.usb && settings.link != Link::Wifi }
+            });
+            if !keep {
+                crate::log(&format!("{} ({}:) disconnected: unmounted", m.label, m.drive));
+            }
+            keep
+        });
+        failed.retain(|udid, _| devs.iter().any(|d| &d.udid == udid));
+
+        for d in &devs {
+            if mounts.contains_key(&d.udid) || !link_ok(settings.link, d) {
+                continue;
+            }
+            if failed.get(&d.udid).is_some_and(|f| f.at.elapsed() < RETRY) {
+                continue;
+            }
+            match try_mount(&rt, d, &settings) {
+                Ok(m) => {
+                    crate::log(&format!(
+                        "mounted {} at {}: over {}",
+                        m.label,
+                        m.drive,
+                        if m.via_wifi { "Wi-Fi" } else { "USB" }
+                    ));
+                    if settings.open_explorer {
+                        crate::open_drive(m.drive);
+                    }
+                    failed.remove(&d.udid);
+                    mounts.insert(d.udid.clone(), m);
+                }
+                Err(e) => {
+                    let msg = reason(&e);
+                    if failed.get(&d.udid).is_none_or(|f| f.msg != msg) {
+                        crate::log(&format!("couldn't mount {}: {e:#}", d.udid));
+                    }
+                    let label = failed.get(&d.udid).map(|f| f.label.clone()).unwrap_or_else(|| {
+                        rt.block_on(async {
+                            let dev = Device::open(Some(&d.udid), settings.link).await.ok()?;
+                            dev.name().await
+                        })
+                        .unwrap_or_else(|| "iPad or iPhone".into())
+                    });
+                    failed.insert(d.udid.clone(), Failed { at: Instant::now(), label, msg });
+                }
+            }
+        }
+
+        let mut list: Vec<Dev> = mounts
+            .values()
+            .map(|m| Dev { label: m.label.clone(), drive: Some(m.drive), wifi: m.via_wifi, problem: None })
+            .collect();
+        list.sort_by_key(|d| d.drive);
+        list.extend(failed.values().map(|f| Dev { label: f.label.clone(), drive: None, wifi: false, problem: Some(f.msg.clone()) }));
+        send(&status, &wake, &mut last, Status::Devices(list));
+    }
+
+    for (_, m) in mounts.drain() {
+        m.stop();
+    }
+}
+
+fn try_mount(rt: &tokio::runtime::Runtime, d: &DeviceEntry, s: &Settings) -> anyhow::Result<Mount> {
+    let device = rt.block_on(Device::open(Some(&d.udid), s.link))?;
+    let drive = docdrop_mount::free_drive(s.drive);
+    docdrop_mount::mount(device, s.app.as_deref(), drive)
+}
+
+fn send(tx: &Sender<Status>, wake: &impl Fn(), last: &mut Option<Status>, s: Status) {
+    if last.as_ref() != Some(&s) {
+        *last = Some(s.clone());
+        let _ = tx.send(s);
+        wake();
+    }
+}
