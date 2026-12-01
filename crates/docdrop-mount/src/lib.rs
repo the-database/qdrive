@@ -36,7 +36,40 @@ const WRITE_BURST: usize = 8 * 1024 * 1024;
 /// A device operation taking longer than this counts as a lost connection (a Wi-Fi link that
 /// went away can otherwise hang Explorer).
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
-const SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)";
+/// Who may use the drive's files: SYSTEM and the user who mounted it (`{user}`), nobody else.
+/// The label keeps processes below medium integrity (browser sandboxes and the like) from even
+/// reading.
+const SDDL: &str = "O:{user}G:{user}D:P(A;;FA;;;SY)(A;;FA;;;{user})S:(ML;;NRNWNX;;;ME)";
+
+/// The current user's SID, as a string ("S-1-5-21-...").
+fn user_sid() -> Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            bail!("couldn't read this process's user");
+        }
+        let mut buf = vec![0u8; 256];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            bail!("couldn't read this process's user");
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+            bail!("couldn't read this process's user");
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s.cast());
+        Ok(sid)
+    }
+}
 
 static LOG: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>> = std::sync::OnceLock::new();
 
@@ -147,7 +180,8 @@ pub fn mount(device: Device, app: Option<&str>, drive: Option<char>) -> Result<M
     let (udid, via_wifi) = (device.udid.clone(), device.via_wifi);
     let fs = Fs {
         rt,
-        sd: SecurityDescriptor::from_wstr(&U16CString::from_str(SDDL).unwrap()).map_err(|e| anyhow!(e))?,
+        sd: SecurityDescriptor::from_wstr(&U16CString::from_str(SDDL.replace("{user}", &user_sid()?)).unwrap())
+            .map_err(|e| anyhow!(e))?,
         label: label.clone(),
         device,
         single,
@@ -479,6 +513,8 @@ impl Fs {
             self.st().apps.iter().map(|d| self.folder(&d.folder)).collect()
         } else {
             let mut v = self.on(Use::Meta, dir, async |d, r, _| d.list(r).await).await?;
+            // Names Windows can't use safely (an app can make a file called `..\x`) stay hidden.
+            v.retain(|e| core::windows_safe_name(&e.name));
             // Files being written show under their real names.
             let pend: Vec<(String, String)> = self
                 .st()

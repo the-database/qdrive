@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   # WinFsp's Rust bindings find it through the registry, so it has to be installed to build.
   WINFSP_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
@@ -14,7 +17,10 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The build runs dependencies' build scripts: don't leave the token where they can read it.
+          persist-credentials: false
       - name: Install WinFsp
         shell: pwsh
         run: |
@@ -24,6 +30,6 @@ jobs:
           $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "WinFsp install failed ($($p.ExitCode))" }
       - run: rustup update stable --no-self-update
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked
       - run: cargo test --release --locked

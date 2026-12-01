@@ -662,6 +662,34 @@ pub struct Job {
     pub size: u64,
 }
 
+/// Whether a file name from the device is safe to use as a name on Windows.
+///
+/// Names on the device come from whatever app owns the folder, and iOS allows characters Windows
+/// treats as path syntax: a file named `..\..\Startup\x.bat` must never become a path on the
+/// PC. Rejects separators and the other characters Windows reserves, control characters, `.` and
+/// `..`, names ending in a dot or space (Windows drops those, so they'd name a different file),
+/// and device names like `CON` or `NUL.txt`.
+pub fn windows_safe_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    if name.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c)) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && matches!(stem.chars().nth(3), Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')));
+    !reserved
+}
+
+/// A device file name for printing: control characters (which could rewrite the terminal) shown
+/// as `?`.
+pub fn printable(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// Windows / macOS clutter (Thumbs.db, desktop.ini, .DS_Store) that never goes to the device.
 pub fn is_junk(name: &str) -> bool {
     JUNK.contains(&name.to_lowercase().as_str())
@@ -726,14 +754,24 @@ pub enum Direction {
 
 /// Copy jobs for device paths (files or folders) saved into a local folder. A folder keeps its
 /// name: "Series" into `D:\Out` → `D:\Out\Series\…`.
-pub async fn plan_download(docs: &mut Docs, paths: &[String], dest: &Path) -> Result<Vec<Job>> {
-    let mut jobs = vec![];
+/// What to download, and the device files left out because their names aren't safe on Windows
+/// (see `windows_safe_name`).
+pub async fn plan_download(docs: &mut Docs, paths: &[String], dest: &Path) -> Result<(Vec<Job>, Vec<String>)> {
+    let (mut jobs, mut unsafe_names) = (vec![], vec![]);
     for p in paths {
         let p = p.trim_matches('/');
         let name = p.rsplit('/').next().unwrap_or(p);
         let Some(e) = docs.stat(p).await? else { bail!("{p} doesn't exist") };
+        if !windows_safe_name(name) {
+            unsafe_names.push(p.to_string());
+            continue;
+        }
         if e.is_dir {
             for (rel, size) in docs.walk(p).await? {
+                if !rel.split('/').all(windows_safe_name) {
+                    unsafe_names.push(join(p, &rel));
+                    continue;
+                }
                 let mut local = dest.join(name);
                 for part in rel.split('/') {
                     local.push(part);
@@ -744,7 +782,13 @@ pub async fn plan_download(docs: &mut Docs, paths: &[String], dest: &Path) -> Re
             jobs.push(Job { local: dest.join(name), remote: p.to_string(), size: e.size });
         }
     }
-    Ok(jobs)
+    // Belt and braces: every target must still be inside `dest`.
+    for j in &jobs {
+        if !j.local.starts_with(dest) || j.local.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("refusing to write {} outside {}", j.local.display(), dest.display());
+        }
+    }
+    Ok((jobs, unsafe_names))
 }
 
 /// Runs download jobs in order (always replacing). Stops at the first error or on cancel.
@@ -974,4 +1018,29 @@ pub fn human(b: u64) -> String {
         u += 1;
     }
     if u == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[u]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_safe_names() {
+        for ok in ["Vol 01.cbz", "この音とまれ！ 15.zip", ".hidden", "a.b.c", "COM10.txt", "CONSOLE", "nul-ish.txt", "LPTX"] {
+            assert!(windows_safe_name(ok), "{ok:?} should be allowed");
+        }
+        for bad in [
+            "", ".", "..", r"..\x", r"a\b", "a/b", "C:x", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b",
+            "trailing.", "trailing ", "esc\u{1b}[2J", "tab\tname", "CON", "con.txt", "NUL", "Aux.cbz",
+            "COM1", "lpt9.zip", "COM\u{b9}", "CONIN$", "PRN .txt",
+        ] {
+            assert!(!windows_safe_name(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn printable_hides_control_characters() {
+        assert_eq!(printable("a\u{1b}[31mred\u{7}"), "a?[31mred?");
+        assert_eq!(printable("ok.cbz"), "ok.cbz");
+    }
 }

@@ -133,14 +133,14 @@ async fn run() -> Result<()> {
             let dir = arg(1).unwrap_or("");
             if a.recursive {
                 for (rel, size) in docs.walk(dir).await? {
-                    println!("{:>10}  {}", human(size), core::join(dir, &rel));
+                    println!("{:>10}  {}", human(size), core::printable(&core::join(dir, &rel)));
                 }
             } else {
                 for e in docs.list(dir).await? {
                     if e.is_dir {
-                        println!("{:>10}  {}/", "", e.name);
+                        println!("{:>10}  {}/", "", core::printable(&e.name));
                     } else {
-                        println!("{:>10}  {}", human(e.size), e.name);
+                        println!("{:>10}  {}", human(e.size), core::printable(&e.name));
                     }
                 }
             }
@@ -172,7 +172,7 @@ async fn run() -> Result<()> {
                     println!("  send    {}", j.remote);
                 }
                 for x in &plan.extra {
-                    println!("  {}  {x}", if a.delete { "delete" } else { "extra " });
+                    println!("  {}  {}", if a.delete { "delete" } else { "extra " }, core::printable(x));
                 }
                 return Ok(());
             }
@@ -182,7 +182,7 @@ async fn run() -> Result<()> {
             if !plan.extra.is_empty() {
                 if a.delete {
                     for x in &plan.extra {
-                        println!("  delete  {x}");
+                        println!("  delete  {}", core::printable(x));
                     }
                     if confirm(&format!("delete these {} from the device?", plan.extra.len()), a.yes)? {
                         for x in &plan.extra {
@@ -202,11 +202,14 @@ async fn run() -> Result<()> {
             }
             let dest = if a.to.is_empty() { std::env::current_dir()? } else { PathBuf::from(&a.to) };
             let mut docs = open_docs(&a).await?;
-            let jobs = core::plan_download(&mut docs, &a.rest[1..], &dest).await?;
+            let (jobs, unsafe_names) = core::plan_download(&mut docs, &a.rest[1..], &dest).await?;
+            for n in &unsafe_names {
+                eprintln!("skipped {}: its name isn't safe to use on Windows", core::printable(n));
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let s = core::run_downloads(&mut docs, &jobs, &cancel, &mut |ev| {
                 if let Event::Finished { index, count, remote } = ev {
-                    println!("[{}/{count}] {remote}", index + 1);
+                    println!("[{}/{count}] {}", index + 1, core::printable(&remote));
                 }
             })
             .await?;
