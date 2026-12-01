@@ -2,7 +2,7 @@
 //! talking to it costs. Writes and reads a scratch file in an app's Documents/docdrop-bench
 //! (deleted afterwards).
 //!
-//!   cargo run --release -p docdrop-core --example bench -- <app bundle id or name> [MB]
+//!   cargo run --release -p docdrop-core --example bench -- <app bundle id or name> [MB] [wifi]
 
 use std::time::Instant;
 
@@ -110,9 +110,10 @@ async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let want = args.next().context("usage: bench <app> [MB]")?;
     let mb: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(256);
+    let link = if args.next().is_some_and(|a| a.eq_ignore_ascii_case("wifi")) { Link::Wifi } else { Link::Usb };
     let total = mb * 1024 * 1024;
 
-    let dev = Device::open(None, Link::Usb).await?;
+    let dev = Device::open(None, link).await?;
     let app = dev
         .shared_apps()
         .await?
@@ -123,7 +124,7 @@ async fn run() -> Result<()> {
     docs.raw().remove_all(DIR).await.ok();
     docs.raw().mk_dir(DIR).await?;
     let data: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-    println!("{} MB per test, {} over USB\n", mb, app.name);
+    println!("{} MB per test, {} over {}\n", mb, app.name, if dev.via_wifi { "Wi-Fi" } else { "USB" });
 
     println!("writes (one file, chunk size, chunks waiting for a reply)");
     for (chunk_kb, depth) in [(256, 1), (1024, 1), (4096, 1), (8192, 1), (1024, 2), (1024, 4), (1024, 8), (4096, 4), (8192, 4)] {
