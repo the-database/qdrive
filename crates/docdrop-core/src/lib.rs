@@ -26,6 +26,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub use idevice;
 
+pub mod fd;
+
 const LABEL: &str = "docdrop";
 const DOCS: &str = "/Documents";
 const CHUNK: usize = 1024 * 1024;
@@ -371,6 +373,13 @@ impl Docs {
     }
 
     /// Renames or moves a file or folder. Fails if `to` already exists.
+    /// Sets a file's modified time (Unix seconds).
+    pub async fn set_modified(&mut self, path: &str, unix: i64) -> Result<()> {
+        let ns = (unix.max(0) as u64).saturating_mul(1_000_000_000);
+        self.afc.set_file_time(abs(path)?, ns).await?;
+        Ok(())
+    }
+
     pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         if self.stat(from).await?.is_none() {
             bail!("{from} doesn't exist");
@@ -529,7 +538,8 @@ pub struct Job {
     pub size: u64,
 }
 
-fn is_junk(name: &str) -> bool {
+/// Windows / macOS clutter (Thumbs.db, desktop.ini, .DS_Store) that never goes to the device.
+pub fn is_junk(name: &str) -> bool {
     JUNK.contains(&name.to_lowercase().as_str())
 }
 

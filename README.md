@@ -32,6 +32,7 @@ docdrop sits in the notification area. Click its icon to open the drive; right-c
 
 - Only apps that turn on file sharing have a folder. That's Apple's rule, not docdrop's.
 - Files land in an app only once they're fully copied, so an app never sees half a file.
+- Copied files keep their original dates. Windows clutter (`Thumbs.db`, `desktop.ini`) stays behind.
 - Over Wi-Fi: turn on **Show this iPad when on Wi-Fi** in Apple Devices once, with the cable in.
   docdrop then connects over Wi-Fi when the cable is out.
 - Settings live in `%APPDATA%\docdrop\docdrop.ini` (drive letter, USB or Wi-Fi, and more). The
