@@ -1,0 +1,644 @@
+//! docdrop-core: put files into an iOS / iPadOS app's Documents folder (the "File Sharing"
+//! folder that Apple Devices shows) from Windows, over USB or Wi-Fi.
+//!
+//! It talks to Apple's own device service (usbmuxd, 127.0.0.1:27015 on Windows, installed with
+//! the Apple Devices app or iTunes): lockdown → house_arrest `VendDocuments` → AFC. Nothing runs on
+//! the iPad besides iOS itself, and only apps that set `UIFileSharingEnabled` can be reached.
+//!
+//! Remote paths in this API are relative to the app's Documents folder, with `/` separators
+//! ("Series/Vol 01.cbz"); "" is Documents itself.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use idevice::IdeviceService;
+use idevice::afc::AfcClient;
+use idevice::afc::opcode::AfcFopenMode;
+use idevice::house_arrest::HouseArrestClient;
+use idevice::installation_proxy::InstallationProxyClient;
+use idevice::provider::UsbmuxdProvider;
+use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const LABEL: &str = "docdrop";
+const DOCS: &str = "/Documents";
+const CHUNK: usize = 1024 * 1024;
+/// Suffix of the hidden temp name a file is written under before it's renamed into place.
+pub const PART_SUFFIX: &str = ".docdrop-part";
+/// Windows / macOS clutter that never gets sent.
+const JUNK: [&str; 3] = ["thumbs.db", "desktop.ini", ".ds_store"];
+
+// ---------------------------------------------------------------------------------------------
+// Apple's device service
+// ---------------------------------------------------------------------------------------------
+
+/// The Store version of Apple Devices has no Windows service: its device process starts at
+/// sign-in (a startup task) or when Apple Devices is opened. Package family of that app.
+#[cfg(windows)]
+const APPLE_DEVICES_APP: &str = r"shell:AppsFolder\AppleInc.AppleDevices_nzyj5cx40ttqa!App";
+
+async fn mux() -> Result<UsbmuxdConnection> {
+    UsbmuxdConnection::default().await.map_err(|e| {
+        anyhow!(
+            "can't reach Apple's device service on 127.0.0.1:{} ({e}). Install \"Apple Devices\" \
+             from the Microsoft Store (or iTunes), or open it once so its device service starts.",
+            UsbmuxdAddr::DEFAULT_PORT
+        )
+    })
+}
+
+/// Whether Apple's device service is answering.
+pub async fn service_running() -> bool {
+    UsbmuxdConnection::default().await.is_ok()
+}
+
+/// Makes sure Apple's device service is answering. If it isn't and `start` is set, opens the
+/// Apple Devices app (which starts it) and waits up to 20 s. Returns whether it had to start it.
+pub async fn ensure_service(start: bool) -> Result<bool> {
+    if service_running().await {
+        return Ok(false);
+    }
+    if !start {
+        mux().await?;
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(APPLE_DEVICES_APP)
+            .spawn()
+            .context("couldn't open Apple Devices")?;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if service_running().await {
+                return Ok(true);
+            }
+        }
+    }
+    mux().await?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Devices and apps
+// ---------------------------------------------------------------------------------------------
+
+/// A device as usbmuxd sees it, with its connections merged.
+#[derive(Clone, Debug)]
+pub struct DeviceEntry {
+    pub udid: String,
+    pub usb: bool,
+    pub wifi: Option<IpAddr>,
+}
+
+pub async fn devices() -> Result<Vec<DeviceEntry>> {
+    let raw = mux().await?.get_devices().await?;
+    let mut out: Vec<DeviceEntry> = vec![];
+    for d in raw {
+        let e = match out.iter_mut().position(|e| e.udid == d.udid) {
+            Some(i) => &mut out[i],
+            None => {
+                out.push(DeviceEntry { udid: d.udid.clone(), usb: false, wifi: None });
+                out.last_mut().unwrap()
+            }
+        };
+        match d.connection_type {
+            Connection::Usb => e.usb = true,
+            Connection::Network(ip) => e.wifi = Some(ip),
+            Connection::Unknown(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// USB when connected by cable, otherwise Wi-Fi.
+    #[default]
+    Auto,
+    Usb,
+    Wifi,
+}
+
+/// An app that turns on file sharing.
+#[derive(Clone, Debug)]
+pub struct App {
+    pub name: String,
+    pub bundle_id: String,
+}
+
+/// One device, reached over one connection.
+#[derive(Clone, Debug)]
+pub struct Device {
+    provider: UsbmuxdProvider,
+    pub udid: String,
+    pub via_wifi: bool,
+}
+
+impl Device {
+    /// Picks a device: the one with `udid`, or the only one connected.
+    pub async fn open(udid: Option<&str>, link: Link) -> Result<Device> {
+        let mut devs: Vec<UsbmuxdDevice> = mux().await?.get_devices().await?;
+        if let Some(u) = udid {
+            devs.retain(|d| d.udid.eq_ignore_ascii_case(u));
+        }
+        let is_usb = |d: &UsbmuxdDevice| matches!(d.connection_type, Connection::Usb);
+        match link {
+            Link::Usb => devs.retain(is_usb),
+            Link::Wifi => devs.retain(|d| matches!(d.connection_type, Connection::Network(_))),
+            Link::Auto => {}
+        }
+        devs.sort_by_key(|d| !is_usb(d));
+        let mut udids: Vec<&str> = devs.iter().map(|d| d.udid.as_str()).collect();
+        udids.sort();
+        udids.dedup();
+        match udids.len() {
+            0 => bail!(match link {
+                Link::Wifi => "no device found over Wi-Fi. It has to be paired over USB once, with \"Show this iPad when on Wi-Fi\" on in Apple Devices.",
+                _ => "no device found. Connect it by USB, unlock it, and tap Trust if asked.",
+            }),
+            1 => {
+                let d = &devs[0];
+                Ok(Device {
+                    provider: d.to_provider(UsbmuxdAddr::default(), LABEL),
+                    udid: d.udid.clone(),
+                    via_wifi: !is_usb(d),
+                })
+            }
+            _ => bail!("more than one device connected; pick one: {}", udids.join(", ")),
+        }
+    }
+
+    /// Installed apps that turn on file sharing, sorted by name.
+    pub async fn shared_apps(&self) -> Result<Vec<App>> {
+        let mut ip = InstallationProxyClient::connect(&self.provider)
+            .await
+            .context("couldn't list apps (installation_proxy)")?;
+        let apps = ip.get_apps(Some("User"), None).await?;
+        let mut out: Vec<App> = apps
+            .into_iter()
+            .filter_map(|(id, info)| {
+                let d = info.as_dictionary()?;
+                if !d.get("UIFileSharingEnabled").and_then(|v| v.as_boolean()).unwrap_or(false) {
+                    return None;
+                }
+                let name = ["CFBundleDisplayName", "CFBundleName"]
+                    .iter()
+                    .find_map(|k| d.get(*k).and_then(|v| v.as_string()))
+                    .unwrap_or(&id)
+                    .to_string();
+                Some(App { name, bundle_id: id })
+            })
+            .collect();
+        out.sort_by_key(|a| a.name.to_lowercase());
+        Ok(out)
+    }
+
+    /// Opens an app's Documents folder.
+    pub async fn documents(&self, bundle_id: &str) -> Result<Docs> {
+        let ha = HouseArrestClient::connect(&self.provider)
+            .await
+            .context("couldn't reach house_arrest")?;
+        let afc = ha.vend_documents(bundle_id.to_string()).await.with_context(|| {
+            format!("couldn't open {bundle_id}'s Documents. Is it installed, and does it turn on file sharing?")
+        })?;
+        Ok(Docs { afc })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// An app's Documents folder
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Seconds since the Unix epoch.
+    pub modified: i64,
+}
+
+pub struct Docs {
+    afc: AfcClient,
+}
+
+/// Checks a Documents-relative path and turns it into an AFC path.
+fn abs(rel: &str) -> Result<String> {
+    let rel = rel.trim_matches('/');
+    if rel.split('/').any(|c| c == ".." || c == ".") {
+        bail!("bad path: {rel}");
+    }
+    Ok(if rel.is_empty() { DOCS.to_string() } else { format!("{DOCS}/{rel}") })
+}
+
+pub fn join(dir: &str, name: &str) -> String {
+    let dir = dir.trim_matches('/');
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+}
+
+fn is_part(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(PART_SUFFIX)
+}
+
+impl Docs {
+    /// What's in a folder, folders first, then by name. Hides docdrop's temp files.
+    pub async fn list(&mut self, dir: &str) -> Result<Vec<Entry>> {
+        let base = abs(dir)?;
+        let names = self.afc.list_dir(base.clone()).await.with_context(|| format!("list {dir:?}"))?;
+        let mut out = vec![];
+        for name in names {
+            if name == "." || name == ".." || is_part(&name) {
+                continue;
+            }
+            let info = self.afc.get_file_info(format!("{base}/{name}")).await?;
+            out.push(Entry {
+                is_dir: info.st_ifmt == "S_IFDIR",
+                size: info.size as u64,
+                modified: info.modified.and_utc().timestamp(),
+                name,
+            });
+        }
+        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        Ok(out)
+    }
+
+    pub async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
+        let p = abs(path)?;
+        match self.afc.get_file_info(p).await {
+            Ok(info) => Ok(Some(Entry {
+                name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                is_dir: info.st_ifmt == "S_IFDIR",
+                size: info.size as u64,
+                modified: info.modified.and_utc().timestamp(),
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Every file under `dir`, recursively, as (path relative to `dir`, size).
+    pub async fn walk(&mut self, dir: &str) -> Result<Vec<(String, u64)>> {
+        let mut out = vec![];
+        let mut stack = vec![String::new()];
+        while let Some(sub) = stack.pop() {
+            for e in self.list(&join(dir, &sub)).await? {
+                let rel = join(&sub, &e.name);
+                if e.is_dir { stack.push(rel) } else { out.push((rel, e.size)) }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Creates a folder and any missing parents. Fine if it already exists.
+    pub async fn mkdir_all(&mut self, dir: &str) -> Result<()> {
+        let mut cur = String::new();
+        for part in dir.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
+            cur = join(&cur, part);
+            match self.stat(&cur).await? {
+                Some(e) if e.is_dir => {}
+                Some(_) => bail!("{cur} is a file, not a folder"),
+                None => self.afc.mk_dir(abs(&cur)?).await.with_context(|| format!("create folder {cur}"))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes a file, or a folder with everything in it.
+    pub async fn remove(&mut self, path: &str) -> Result<()> {
+        if path.trim_matches('/').is_empty() {
+            bail!("refusing to delete the whole Documents folder");
+        }
+        if self.stat(path).await?.is_none() {
+            bail!("{path} doesn't exist");
+        }
+        self.afc.remove_all(abs(path)?).await.with_context(|| format!("delete {path}"))?;
+        Ok(())
+    }
+
+    /// Renames or moves a file or folder. Fails if `to` already exists.
+    pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        if self.stat(from).await?.is_none() {
+            bail!("{from} doesn't exist");
+        }
+        if self.stat(to).await?.is_some() {
+            bail!("{to} already exists");
+        }
+        if let Some((parent, _)) = to.trim_matches('/').rsplit_once('/') {
+            self.mkdir_all(parent).await?;
+        }
+        self.afc.rename(abs(from)?, abs(to)?).await.with_context(|| format!("move {from} → {to}"))?;
+        Ok(())
+    }
+
+    /// Copies one local file to `remote`, writing a hidden temp file and renaming it into place
+    /// so a reader never picks up half a file. Calls `on_bytes(n)` as data goes out. Creates
+    /// missing folders. Replaces an existing file.
+    pub async fn upload(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let remote = remote.trim_matches('/');
+        let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
+        if !dir.is_empty() {
+            self.mkdir_all(dir).await?;
+        }
+        let part = join(dir, &format!(".{name}{PART_SUFFIX}"));
+
+        let mut src = tokio::fs::File::open(local).await.with_context(|| local.display().to_string())?;
+        let mut fd = self.afc.open(abs(&part)?, AfcFopenMode::WrOnly).await.with_context(|| format!("create {part}"))?;
+        let mut buf = vec![0u8; CHUNK];
+        let res: Result<bool> = async {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let n = src.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(true);
+                }
+                fd.write_all(&buf[..n]).await?;
+                on_bytes(n as u64);
+            }
+        }
+        .await;
+        let _ = fd.flush().await;
+        let closed = fd.close().await;
+        let finished = res?;
+        closed?;
+        if !finished {
+            self.afc.remove(abs(&part)?).await.ok();
+            bail!(Cancelled);
+        }
+        if self.stat(remote).await?.is_some() {
+            self.afc.remove_all(abs(remote)?).await.with_context(|| format!("replace {remote}"))?;
+        }
+        self.afc.rename(abs(&part)?, abs(remote)?).await.with_context(|| format!("finish {remote}"))?;
+        Ok(())
+    }
+
+    /// Deletes temp files left by an interrupted copy, anywhere under `dir`.
+    pub async fn clean_parts(&mut self, dir: &str) -> Result<usize> {
+        let mut n = 0;
+        let mut stack = vec![dir.trim_matches('/').to_string()];
+        while let Some(d) = stack.pop() {
+            let base = abs(&d)?;
+            for name in self.afc.list_dir(base.clone()).await? {
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let p = join(&d, &name);
+                if is_part(&name) {
+                    self.afc.remove(abs(&p)?).await.ok();
+                    n += 1;
+                } else if self.afc.get_file_info(format!("{base}/{name}")).await?.st_ifmt == "S_IFDIR" {
+                    stack.push(p);
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Returned (as the error) when a copy is cancelled.
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+// ---------------------------------------------------------------------------------------------
+// Planning and running copies
+// ---------------------------------------------------------------------------------------------
+
+/// One file to copy.
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub local: PathBuf,
+    /// Documents-relative destination.
+    pub remote: String,
+    pub size: u64,
+}
+
+fn is_junk(name: &str) -> bool {
+    JUNK.contains(&name.to_lowercase().as_str())
+}
+
+/// Every file under a local folder as (path relative to it with `/`, full path, size).
+fn local_files(root: &Path) -> Result<Vec<(String, PathBuf, u64)>> {
+    let mut out = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+            let e = e?;
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && !is_junk(&name) && !is_part(&name) {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((rel, p.clone(), e.metadata()?.len()));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Copy jobs for files and folders dropped into `dest`. A folder keeps its own name:
+/// `C:\Manga\Series` into "" → "Series/…".
+pub fn plan_send(paths: &[PathBuf], dest: &str) -> Result<Vec<Job>> {
+    let mut jobs = vec![];
+    for p in paths {
+        let meta = std::fs::metadata(p).with_context(|| p.display().to_string())?;
+        let name = p
+            .file_name()
+            .ok_or_else(|| anyhow!("{} has no name", p.display()))?
+            .to_string_lossy()
+            .into_owned();
+        if meta.is_dir() {
+            for (rel, local, size) in local_files(p)? {
+                jobs.push(Job { local, remote: join(dest, &join(&name, &rel)), size });
+            }
+        } else if !is_junk(&name) {
+            jobs.push(Job { local: p.clone(), remote: join(dest, &name), size: meta.len() });
+        }
+    }
+    Ok(jobs)
+}
+
+/// What a sync would do.
+#[derive(Clone, Debug, Default)]
+pub struct SyncPlan {
+    /// New files, and files whose size differs.
+    pub upload: Vec<Job>,
+    /// Files already on the device at the same size.
+    pub unchanged: usize,
+    /// On the device but not in the local folder: whole folders (ending in `/`) and files.
+    /// Only deleted when the caller asks for it.
+    pub extra: Vec<String>,
+}
+
+/// Mirrors the *contents* of `local_root` into `dest`: `D:\Manga\Series\Vol 1.cbz` with
+/// dest "" → "Series/Vol 1.cbz".
+pub async fn plan_sync(docs: &mut Docs, local_root: &Path, dest: &str) -> Result<SyncPlan> {
+    if !local_root.is_dir() {
+        bail!("{} isn't a folder", local_root.display());
+    }
+    let local = local_files(local_root)?;
+    let remote: BTreeMap<String, u64> = match docs.stat(dest).await? {
+        Some(e) if e.is_dir => docs.walk(dest).await?.into_iter().collect(),
+        Some(_) => bail!("{dest} is a file, not a folder"),
+        None => BTreeMap::new(),
+    };
+
+    let mut plan = SyncPlan::default();
+    let mut local_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut local_set: BTreeSet<&str> = BTreeSet::new();
+    for (rel, path, size) in &local {
+        local_set.insert(rel);
+        let mut d = rel.as_str();
+        while let Some((parent, _)) = d.rsplit_once('/') {
+            local_dirs.insert(parent.to_string());
+            d = parent;
+        }
+        if remote.get(rel) == Some(size) {
+            plan.unchanged += 1;
+        } else {
+            plan.upload.push(Job { local: path.clone(), remote: join(dest, rel), size: *size });
+        }
+    }
+
+    // Extras: report a folder once when the whole folder is gone locally, else single files.
+    let mut gone_dirs: BTreeSet<String> = BTreeSet::new();
+    for rel in remote.keys() {
+        if local_set.contains(rel.as_str()) {
+            continue;
+        }
+        // The topmost ancestor folder that doesn't exist locally, if any.
+        let mut top: Option<String> = None;
+        let mut acc = String::new();
+        for part in rel.split('/').collect::<Vec<_>>().split_last().map(|(_, dirs)| dirs.to_vec()).unwrap_or_default() {
+            acc = join(&acc, part);
+            if !local_dirs.contains(&acc) {
+                top = Some(acc.clone());
+                break;
+            }
+        }
+        match top {
+            Some(d) => {
+                if gone_dirs.insert(d.clone()) {
+                    plan.extra.push(format!("{}/", join(dest, &d)));
+                }
+            }
+            None => plan.extra.push(join(dest, rel)),
+        }
+    }
+    Ok(plan)
+}
+
+/// Progress of a batch of copies.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Starting file `index` (0-based) of `count`.
+    File { index: usize, count: usize, remote: String, size: u64 },
+    /// Skipped because the device already has it at the same size.
+    Skipped { index: usize, count: usize, remote: String },
+    /// Bytes: done (including skipped files) of total, and bytes actually sent.
+    Bytes { done: u64, total: u64, sent: u64 },
+    Finished { index: usize, count: usize, remote: String },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub sent: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+    pub elapsed: Duration,
+}
+
+impl Summary {
+    pub fn rate(&self) -> u64 {
+        (self.bytes as f64 / self.elapsed.as_secs_f64().max(0.001)) as u64
+    }
+}
+
+/// Runs copy jobs in order. Without `overwrite`, a file already on the device at the same size
+/// is skipped. Stops at the first error, or with `Cancelled` when `cancel` is set.
+pub async fn run_jobs(
+    docs: &mut Docs,
+    jobs: &[Job],
+    overwrite: bool,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Summary> {
+    let total: u64 = jobs.iter().map(|j| j.size).sum();
+    let start = Instant::now();
+    let mut s = Summary::default();
+    let mut done = 0u64;
+    let count = jobs.len();
+    for (index, job) in jobs.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(Cancelled);
+        }
+        if !overwrite {
+            if let Some(e) = docs.stat(&job.remote).await? {
+                if !e.is_dir && e.size == job.size {
+                    done += job.size;
+                    s.skipped += 1;
+                    on_event(Event::Skipped { index, count, remote: job.remote.clone() });
+                    on_event(Event::Bytes { done, total, sent: s.bytes });
+                    continue;
+                }
+            }
+        }
+        on_event(Event::File { index, count, remote: job.remote.clone(), size: job.size });
+        let mut last = Instant::now();
+        let mut file_done = 0u64;
+        let base_done = done;
+        let base_sent = s.bytes;
+        docs.upload(&job.local, &job.remote, cancel, &mut |n| {
+            file_done += n;
+            if last.elapsed() >= Duration::from_millis(100) {
+                last = Instant::now();
+                on_event(Event::Bytes { done: base_done + file_done, total, sent: base_sent + file_done });
+            }
+        })
+        .await?;
+        done += job.size;
+        s.bytes += job.size;
+        s.sent += 1;
+        on_event(Event::Bytes { done, total, sent: s.bytes });
+        on_event(Event::Finished { index, count, remote: job.remote.clone() });
+    }
+    s.elapsed = start.elapsed();
+    Ok(s)
+}
+
+pub fn human(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < U.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[u]) }
+}

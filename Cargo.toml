@@ -1,10 +1,18 @@
-[package]
-name = "docdrop"
+[workspace]
+resolver = "3"
+members = ["crates/docdrop-core", "crates/docdrop"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1.0.105"
 idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "installation_proxy", "house_arrest", "afc", "ring"] }
-plist = "1.10.5"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "net", "signal"] }
+docdrop-core = { path = "crates/docdrop-core" }
+
+[profile.release]
+lto = "thin"
+strip = true
