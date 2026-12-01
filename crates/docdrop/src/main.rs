@@ -20,6 +20,9 @@ docdrop: copy files into an iPad/iPhone app's Documents folder, over USB or Wi-F
   docdrop sync  <folder> [--to <dir>] [--delete] [--dry-run]
                                       mirror a folder's contents: send what's new or changed;
                                       --delete also removes what's no longer in the folder
+  docdrop get   <path>... [--to <pc-folder>]
+                                      copy files or folders from the device to the PC
+                                      (default: the current folder)
   docdrop mkdir <dir>                 create a folder
   docdrop mv    <from> <to>           rename or move
   docdrop rm    <path>...             delete files or folders (asks first)
@@ -191,6 +194,23 @@ async fn run() -> Result<()> {
                     println!("(left {} extra in place; --dry-run lists them, --delete removes them)", plan.extra.len());
                 }
             }
+            Ok(())
+        }
+        "get" => {
+            if a.rest.len() < 2 {
+                bail!("usage: docdrop get <path>... [--to <pc-folder>] --app <app>");
+            }
+            let dest = if a.to.is_empty() { std::env::current_dir()? } else { PathBuf::from(&a.to) };
+            let mut docs = open_docs(&a).await?;
+            let jobs = core::plan_download(&mut docs, &a.rest[1..], &dest).await?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let s = core::run_downloads(&mut docs, &jobs, &cancel, &mut |ev| {
+                if let Event::Finished { index, count, remote } = ev {
+                    println!("[{}/{count}] {remote}", index + 1);
+                }
+            })
+            .await?;
+            println!("done: {} files, {} in {:.1}s ({}/s)", s.sent, human(s.bytes), s.elapsed.as_secs_f64(), human(s.rate()));
             Ok(())
         }
         "mkdir" => {

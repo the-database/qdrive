@@ -263,7 +263,7 @@ impl Docs {
                 name,
             });
         }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.name, &b.name)));
         Ok(out)
     }
 
@@ -401,6 +401,55 @@ impl Docs {
         Ok(())
     }
 
+    /// Copies one file from the device to `local`, through a temp file beside it that's renamed
+    /// into place when complete. Replaces an existing file.
+    pub async fn download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        if let Some(parent) = local.parent() {
+            tokio::fs::create_dir_all(parent).await.with_context(|| parent.display().to_string())?;
+        }
+        let name = local.file_name().ok_or_else(|| anyhow!("bad target {}", local.display()))?;
+        let part = local.with_file_name(format!(".{}{PART_SUFFIX}", name.to_string_lossy()));
+        let mut fd = self.afc.open(abs(remote)?, AfcFopenMode::RdOnly).await.with_context(|| format!("open {remote}"))?;
+        let mut dst = tokio::fs::File::create(&part).await.with_context(|| part.display().to_string())?;
+        let mut buf = vec![0u8; CHUNK];
+        let res: Result<bool> = async {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let n = fd.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(true);
+                }
+                dst.write_all(&buf[..n]).await?;
+                on_bytes(n as u64);
+            }
+        }
+        .await;
+        let closed = fd.close().await.map_err(anyhow::Error::from);
+        dst.flush().await.ok();
+        drop(dst);
+        let finished = match (res, closed) {
+            (Ok(f), Ok(())) => f,
+            (Err(e), _) | (_, Err(e)) => {
+                tokio::fs::remove_file(&part).await.ok();
+                return Err(e);
+            }
+        };
+        if !finished {
+            tokio::fs::remove_file(&part).await.ok();
+            bail!(Cancelled);
+        }
+        tokio::fs::rename(&part, local).await.with_context(|| local.display().to_string())?;
+        Ok(())
+    }
+
     /// Deletes temp files left by an interrupted copy, anywhere under `dir`.
     pub async fn clean_parts(&mut self, dir: &str) -> Result<usize> {
         let mut n = 0;
@@ -499,6 +548,106 @@ pub fn plan_send(paths: &[PathBuf], dest: &str) -> Result<Vec<Job>> {
         }
     }
     Ok(jobs)
+}
+
+/// Which way a job copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    ToDevice,
+    ToPc,
+}
+
+/// Copy jobs for device paths (files or folders) saved into a local folder. A folder keeps its
+/// name: "Series" into `D:\Out` → `D:\Out\Series\…`.
+pub async fn plan_download(docs: &mut Docs, paths: &[String], dest: &Path) -> Result<Vec<Job>> {
+    let mut jobs = vec![];
+    for p in paths {
+        let p = p.trim_matches('/');
+        let name = p.rsplit('/').next().unwrap_or(p);
+        let Some(e) = docs.stat(p).await? else { bail!("{p} doesn't exist") };
+        if e.is_dir {
+            for (rel, size) in docs.walk(p).await? {
+                let mut local = dest.join(name);
+                for part in rel.split('/') {
+                    local.push(part);
+                }
+                jobs.push(Job { local, remote: join(p, &rel), size });
+            }
+        } else {
+            jobs.push(Job { local: dest.join(name), remote: p.to_string(), size: e.size });
+        }
+    }
+    Ok(jobs)
+}
+
+/// Runs download jobs in order (always replacing). Stops at the first error or on cancel.
+pub async fn run_downloads(
+    docs: &mut Docs,
+    jobs: &[Job],
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Summary> {
+    let total: u64 = jobs.iter().map(|j| j.size).sum();
+    let start = Instant::now();
+    let mut s = Summary::default();
+    let count = jobs.len();
+    for (index, job) in jobs.iter().enumerate() {
+        on_event(Event::File { index, count, remote: job.remote.clone(), size: job.size });
+        let mut last = Instant::now();
+        let mut file_done = 0u64;
+        let base = s.bytes;
+        docs.download(&job.remote, &job.local, cancel, &mut |n| {
+            file_done += n;
+            if last.elapsed() >= Duration::from_millis(100) {
+                last = Instant::now();
+                on_event(Event::Bytes { done: base + file_done, total, sent: base + file_done });
+            }
+        })
+        .await?;
+        s.bytes += job.size;
+        s.sent += 1;
+        on_event(Event::Bytes { done: s.bytes, total, sent: s.bytes });
+        on_event(Event::Finished { index, count, remote: job.remote.clone() });
+    }
+    s.elapsed = start.elapsed();
+    Ok(s)
+}
+
+/// Compares names the way Explorer does: digit runs by value, so "Vol 2" < "Vol 10".
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Equal,
+            (None, _) => return Less,
+            (_, None) => return Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(&c) = it.peek().filter(|c| c.is_ascii_digit()) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (m, n) = (take(&mut x), take(&mut y));
+                let (mt, nt) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
+                let o = mt.len().cmp(&nt.len()).then_with(|| mt.cmp(nt)).then_with(|| m.len().cmp(&n.len()));
+                if o != Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
 }
 
 /// What a sync would do.

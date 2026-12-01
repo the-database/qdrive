@@ -806,9 +806,12 @@ dependencies = [
  "chrono",
  "docdrop-core",
  "eframe",
+ "raw-window-handle",
  "rfd",
  "serde",
  "tokio",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
