@@ -192,7 +192,7 @@ impl Menus {
                 for d in devs {
                     match (d.drive, &d.problem) {
                         (Some(c), _) => {
-                            let how = if d.wifi { "Wi-Fi" } else { "USB" };
+                            let how = &d.how;
                             let text = if many {
                                 format!("Open {} ({c}:, {how})", d.label)
                             } else {
@@ -262,8 +262,8 @@ fn tooltip(status: &Status) -> String {
             let lines: Vec<String> = d
                 .iter()
                 .map(|d| match (d.drive, &d.problem) {
-                    (Some(c), _) if d.slow_usb => format!("{} on {c}: (USB 2 speed: try a USB 3 cable)", d.label),
-                    (Some(c), _) => format!("{} on {c}:", d.label),
+                    (Some(c), _) if d.slow_usb => format!("{} on {c}: over USB 2 (try a USB 3 cable)", d.label),
+                    (Some(c), _) => format!("{} on {c}: over {}", d.label, d.how),
                     (None, Some(p)) => format!("{}: {p}", d.label),
                     _ => d.label.clone(),
                 })

@@ -15,10 +15,10 @@ async fn main() {
     for d in devs {
         match usb::link(&d.udid) {
             Some(l) => println!(
-                "{}: supports USB 3: {}, running at USB 3: {}{}",
+                "{}: running at {}, supports USB 3: {}{}",
                 d.udid,
+                l.describe(),
                 l.supports_usb3,
-                l.runs_usb3,
                 if l.supports_usb3 && !l.runs_usb3 { "  -> cable or port holds it back" } else { "" }
             ),
             None => println!("{}: no USB link (Wi-Fi only, or Windows can't say)", d.udid),

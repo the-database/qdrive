@@ -21,6 +21,8 @@ struct Mounted {
     m: Mount,
     /// Connected by USB at USB 2 speed though it supports USB 3: its cable or port holds it back.
     slow_usb: bool,
+    /// How it's connected: "Wi-Fi", "USB 3 (5 Gbps)", "USB 2"...
+    how: String,
 }
 
 impl Drop for Mounted {
@@ -53,6 +55,8 @@ pub struct Dev {
     pub problem: Option<String>,
     /// Running at USB 2 speed over a cable or port that can't do USB 3, though it could.
     pub slow_usb: bool,
+    /// How it's connected: "Wi-Fi", "USB 3 (5 Gbps)", "USB 2", or just "USB" if Windows can't say.
+    pub how: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,8 +202,8 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
                         "mounted {} at {}: over {}{}",
                         m.label,
                         m.drive,
-                        if m.via_wifi { "Wi-Fi" } else { "USB" },
-                        if m.slow_usb { " at USB 2 speed, though it supports USB 3" } else { "" }
+                        m.how,
+                        if m.slow_usb { ", though it supports USB 3" } else { "" }
                     ));
                     if settings.open_explorer {
                         crate::open_drive(m.drive);
@@ -233,6 +237,7 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
                 wifi: m.via_wifi,
                 problem: None,
                 slow_usb: m.slow_usb,
+                how: m.how.clone(),
             })
             .collect();
         list.sort_by_key(|d| d.drive);
@@ -243,6 +248,7 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
             wifi: false,
             problem: Some(f.msg.clone()),
             slow_usb: false,
+            how: String::new(),
         }));
         send(&status, &wake, &mut last, Status::Devices(list));
     }
@@ -257,9 +263,14 @@ fn try_mount(rt: &tokio::runtime::Runtime, d: &DeviceEntry, s: &Settings) -> any
     settings::drive_icon(drive, true);
     match docdrop_mount::mount(device, s.app.as_deref(), Some(drive)) {
         Ok(m) => {
-            let slow_usb = !m.via_wifi
-                && crate::usb::link(&m.udid).is_some_and(|l| l.supports_usb3 && !l.runs_usb3);
-            Ok(Mounted { m, slow_usb })
+            let link = if m.via_wifi { None } else { crate::usb::link(&m.udid) };
+            let slow_usb = link.as_ref().is_some_and(|l| l.supports_usb3 && !l.runs_usb3);
+            let how = match (&link, m.via_wifi) {
+                (_, true) => "Wi-Fi".to_string(),
+                (Some(l), false) => l.describe().to_string(),
+                (None, false) => "USB".to_string(),
+            };
+            Ok(Mounted { m, slow_usb, how })
         }
         Err(e) => {
             settings::drive_icon(drive, false);

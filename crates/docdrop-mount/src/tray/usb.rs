@@ -69,13 +69,26 @@ fn find_device(udid: &str) -> Option<u32> {
 pub struct UsbLink {
     pub supports_usb3: bool,
     pub runs_usb3: bool,
+    /// Running at 10 Gbps or more (USB 3.1 Gen 2 and up).
+    pub runs_10g: bool,
+}
+
+impl UsbLink {
+    /// How it's connected, for people: "USB 3 (10 Gbps)", "USB 3 (5 Gbps)" or "USB 2".
+    pub fn describe(&self) -> &'static str {
+        match (self.runs_usb3, self.runs_10g) {
+            (true, true) => "USB 3 (10 Gbps)",
+            (true, false) => "USB 3 (5 Gbps)",
+            _ => "USB 2",
+        }
+    }
 }
 
 pub fn link(udid: &str) -> Option<UsbLink> {
     // Debug builds only: lets the warning be tested without a USB 2 cable.
     #[cfg(debug_assertions)]
     if std::env::var_os("DOCDROP_PRETEND_USB2").is_some() {
-        return Some(UsbLink { supports_usb3: true, runs_usb3: false });
+        return Some(UsbLink { supports_usb3: true, runs_usb3: false, runs_10g: false });
     }
     let node = find_device(udid)?;
     unsafe {
@@ -124,8 +137,9 @@ pub fn link(udid: &str) -> Option<UsbLink> {
         if ok == 0 {
             return None;
         }
-        // Flags: bit 0 operating at SuperSpeed or higher, bit 1 SuperSpeed capable or higher.
+        // Flags: bit 0 operating at SuperSpeed or higher, bit 1 SuperSpeed capable or higher,
+        // bit 2 operating at SuperSpeedPlus (10 Gbps) or higher.
         let flags = info[3];
-        Some(UsbLink { supports_usb3: flags & 0b10 != 0, runs_usb3: flags & 0b01 != 0 })
+        Some(UsbLink { supports_usb3: flags & 0b10 != 0, runs_usb3: flags & 0b01 != 0, runs_10g: flags & 0b100 != 0 })
     }
 }
