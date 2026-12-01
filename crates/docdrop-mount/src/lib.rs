@@ -26,9 +26,13 @@ use winfsp_wrs::*;
 const CACHE_TTL: Duration = Duration::from_secs(1);
 /// How long the list of apps at the root is reused before asking the device again.
 const APPS_TTL: Duration = Duration::from_secs(30);
-/// Reads fetch at least this much, so apps reading in small pieces don't pay a device round
-/// trip per piece.
-const READ_AHEAD: usize = 2 * 1024 * 1024;
+/// Reads moving forward through a file fetch this much at once (as several packets in flight).
+const READ_AHEAD: usize = 8 * 1024 * 1024;
+/// Reads elsewhere (a zip reader checking the end of the file, Explorer peeking at the start
+/// and end of a file it just copied) fetch at least this much.
+const READ_SMALL: usize = 256 * 1024;
+/// Writes are collected up to this much and sent as one burst.
+const WRITE_BURST: usize = 8 * 1024 * 1024;
 /// A device operation taking longer than this counts as a lost connection (a Wi-Fi link that
 /// went away can otherwise hang Explorer).
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,8 +48,10 @@ pub fn set_log(f: impl Fn(&str) + Send + Sync + 'static) {
 /// Logs each open, create, cleanup and close when DOCDROP_DEBUG is set.
 fn debug(msg: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DOCDROP_DEBUG").is_some()) {
-        log(&msg());
+        let ms = START.get_or_init(Instant::now).elapsed().as_millis();
+        log(&format!("{ms:>7} {}", msg()));
     }
 }
 
@@ -186,6 +192,8 @@ struct Pending {
     refs: usize,
     /// Modified time Windows set on it, applied again once it's in place.
     mtime: Option<i64>,
+    /// Some of its data never reached the device: it's deleted instead of moved into place.
+    broken: bool,
 }
 
 /// A folder at the drive's root: one app's Documents.
@@ -302,6 +310,14 @@ struct HState {
     pos: Option<u64>,
     /// Read-ahead: data starting at this offset.
     rcache: Option<(u64, Vec<u8>)>,
+    /// Writes not sent yet, starting at `woff`: consecutive writes go out together.
+    wbuf: Vec<u8>,
+    woff: u64,
+    /// The file was made bigger and the device hasn't been told yet. Copies set the final size
+    /// before writing, and the writes fill it anyway; any gap left is applied when it's flushed.
+    grown: bool,
+    /// How big the file is on the device, as far as this handle knows.
+    dev_size: u64,
 }
 
 fn parent(p: &str) -> &str {
@@ -536,6 +552,49 @@ impl Fs {
         .await
     }
 
+    /// Sends the handle's collected writes, and a size it grew to, if any.
+    async fn flush_writes(&self, h: &Handle) -> Result<()> {
+        let (buf, off, grow_to) = {
+            let mut s = h.st.lock().unwrap();
+            let end = (s.woff + s.wbuf.len() as u64).max(s.dev_size);
+            // Only if the writes didn't fill it.
+            let grow_to = (std::mem::take(&mut s.grown) && s.size > end).then_some(s.size);
+            (std::mem::take(&mut s.wbuf), s.woff, grow_to)
+        };
+        if buf.is_empty() && grow_to.is_none() {
+            return Ok(());
+        }
+        let r = self
+            .with_fd(h, true, async |afc, fd, pos| {
+                let mut pos = pos;
+                if !buf.is_empty() {
+                    if pos != Some(off) {
+                        fd::seek(afc, fd, off).await?;
+                    }
+                    fd::write_burst(afc, fd, &buf).await?;
+                    pos = Some(off + buf.len() as u64);
+                }
+                if let Some(size) = grow_to {
+                    fd::set_size(afc, fd, size).await?;
+                }
+                Ok(((), pos))
+            })
+            .await;
+        if r.is_ok() {
+            let mut s = h.st.lock().unwrap();
+            s.dev_size = s.dev_size.max(off + buf.len() as u64).max(grow_to.unwrap_or(0));
+        }
+        let path = h.path.lock().unwrap().clone();
+        let mut st = self.st();
+        st.stats.remove(&path);
+        if r.is_err() {
+            if let Some(p) = st.pending.get_mut(&path) {
+                p.broken = true;
+            }
+        }
+        r
+    }
+
     /// Closes the handle's device-side file, if it's open on the current connection.
     async fn close_fd(&self, h: &Handle) -> Result<()> {
         if h.st.lock().unwrap().fd.is_none() {
@@ -634,7 +693,7 @@ impl FileSystemInterface for Fs {
             path: Mutex::new(path),
             is_dir: e.is_dir,
             junk: false,
-            st: Mutex::new(HState { size: e.size, mtime: e.modified, pending, ..Default::default() }),
+            st: Mutex::new(HState { size: e.size, dev_size: e.size, mtime: e.modified, pending, ..Default::default() }),
         };
         Ok((Arc::new(h), info(e.is_dir, e.size, e.modified)))
     }
@@ -669,13 +728,19 @@ impl FileSystemInterface for Fs {
             let fd = fd::open(d.raw(), &core::afc_path(r)?, AfcFopenMode::Wr).await?;
             Ok((fd, epoch))
         }))?;
-        self.st().pending.insert(path.clone(), Pending { part, refs: 1, mtime: None });
+        self.st().pending.insert(path.clone(), Pending { part, refs: 1, mtime: None, broken: false });
         debug(|| format!("create {path}: refs 1"));
         let st = HState { fd: Some(fd), fd_write: true, epoch, mtime: now, pending: true, pos: Some(0), ..Default::default() };
         Ok((new(false, st), info(false, 0, now)))
     }
 
     fn overwrite(&self, ctx: Self::FileContext, _attrs: FileAttributes, _replace: bool, _alloc: u64) -> Result<FileInfo, NTSTATUS> {
+        {
+            let mut s = ctx.st.lock().unwrap();
+            s.wbuf.clear();
+            s.grown = false;
+            s.dev_size = 0;
+        }
         if !ctx.junk {
             self.op(self.with_fd(&ctx, true, async |afc, fd, _| {
                 fd::set_size(afc, fd, 0).await?;
@@ -700,6 +765,12 @@ impl FileSystemInterface for Fs {
         // Windows may hold the handle a while after this; its read-ahead isn't needed any more.
         ctx.st.lock().unwrap().rcache = None;
         let r = self.op(async {
+            if flags.is(CleanupFlags::DELETE) {
+                ctx.st.lock().unwrap().wbuf.clear();
+            } else if let Err(e) = self.flush_writes(&ctx).await {
+                // Windows already counts these writes as done and can't be told now.
+                log(&format!("couldn't finish writing {path}: {e:#}"));
+            }
             self.close_fd(&ctx).await?;
             let pending = std::mem::take(&mut ctx.st.lock().unwrap().pending);
             if flags.is(CleanupFlags::DELETE) && !self.fixed(&path) {
@@ -734,11 +805,25 @@ impl FileSystemInterface for Fs {
             };
             if let Some(p) = done {
                 let from = self.route(&p.part).map(|r| r.1).unwrap_or_default();
+                if p.broken {
+                    // Part of it never reached the device: better missing than incomplete.
+                    log(&format!("{path} didn't copy completely; removed it"));
+                    self.on(Use::Meta, &p.part, async |d, r, _| {
+                        d.raw().remove(core::afc_path(r)?).await.ok();
+                        Ok(())
+                    })
+                    .await?;
+                    self.st().forget(&path);
+                    return Ok(());
+                }
                 self.on(Use::Meta, &path, async |d, to, _| {
                     let afc = d.raw();
-                    let to_abs = core::afc_path(to)?;
-                    afc.remove_all(to_abs.clone()).await.ok();
-                    afc.rename(core::afc_path(&from)?, to_abs.clone()).await?;
+                    let (from_abs, to_abs) = (core::afc_path(&from)?, core::afc_path(to)?);
+                    // A move replaces a file already there; a folder in the way has to go first.
+                    if afc.rename(from_abs.clone(), to_abs.clone()).await.is_err() {
+                        afc.remove_all(to_abs.clone()).await.ok();
+                        afc.rename(from_abs, to_abs).await?;
+                    }
                     debug(|| format!("  moved {from} -> {to}"));
                     if let Some(t) = p.mtime {
                         d.set_modified(to, t).await.ok();
@@ -758,11 +843,17 @@ impl FileSystemInterface for Fs {
     fn close(&self, ctx: Self::FileContext) {
         debug(|| format!("close {}", ctx.path.lock().unwrap()));
         if !ctx.junk {
-            let _ = self.op(self.close_fd(&ctx));
+            let _ = self.op(async {
+                if let Err(e) = self.flush_writes(&ctx).await {
+                    log(&format!("couldn't finish writing {}: {e:#}", ctx.path.lock().unwrap()));
+                }
+                self.close_fd(&ctx).await
+            });
         }
     }
 
     fn read(&self, ctx: Self::FileContext, buffer: &mut [u8], offset: u64) -> Result<usize, NTSTATUS> {
+        debug(|| format!("read {} @{offset} +{}", ctx.path.lock().unwrap(), buffer.len()));
         let size = ctx.st.lock().unwrap().size;
         if ctx.junk || offset >= size {
             return Err(STATUS_END_OF_FILE);
@@ -778,12 +869,26 @@ impl FileSystemInterface for Fs {
                 }
             }
         }
-        let fetch = want.max(READ_AHEAD).min((size - offset) as usize);
+        // Reading what this handle wrote: send it first.
+        let unsent = {
+            let s = ctx.st.lock().unwrap();
+            !s.wbuf.is_empty() || s.grown
+        };
+        if unsent {
+            self.op(self.flush_writes(&ctx))?;
+        }
+        // Reading on from where the last fetch ended: fetch a big burst. Anything else (a first
+        // read, or Explorer peeking at the start and end of a file) fetches a little.
+        let onward = {
+            let s = ctx.st.lock().unwrap();
+            s.rcache.as_ref().is_some_and(|(off, d)| off + d.len() as u64 == offset)
+        };
+        let fetch = want.max(if onward { READ_AHEAD } else { READ_SMALL }).min((size - offset) as usize);
         let data = self.op(self.with_fd(&ctx, false, async |afc, fd, pos| {
             if pos != Some(offset) {
                 fd::seek(afc, fd, offset).await?;
             }
-            let data = fd::read(afc, fd, fetch).await?;
+            let data = fd::read_burst(afc, fd, fetch).await?;
             let end = offset + data.len() as u64;
             Ok((data, Some(end)))
         }))?;
@@ -805,17 +910,30 @@ impl FileSystemInterface for Fs {
                 (offset, buffer.len().min((size - offset) as usize))
             }
         };
+        debug(|| format!("write {} @{offset} +{len}", ctx.path.lock().unwrap()));
         if !ctx.junk {
-            ctx.st.lock().unwrap().rcache = None;
-            self.op(self.with_fd(&ctx, true, async |afc, fd, pos| {
-                if pos != Some(offset) {
-                    fd::seek(afc, fd, offset).await?;
+            // Consecutive writes are collected and sent together; a write anywhere else sends
+            // what's collected first.
+            let follows = {
+                let mut s = ctx.st.lock().unwrap();
+                s.rcache = None;
+                s.wbuf.is_empty() || offset == s.woff + s.wbuf.len() as u64
+            };
+            if !follows {
+                self.op(self.flush_writes(&ctx))?;
+            }
+            let full = {
+                let mut s = ctx.st.lock().unwrap();
+                if s.wbuf.is_empty() {
+                    s.woff = offset;
+                    s.wbuf.reserve(WRITE_BURST);
                 }
-                fd::write(afc, fd, &buffer[..len]).await?;
-                Ok(((), Some(offset + len as u64)))
-            }))?;
-            let path = ctx.path.lock().unwrap().clone();
-            self.st().stats.remove(&path);
+                s.wbuf.extend_from_slice(&buffer[..len]);
+                s.wbuf.len() >= WRITE_BURST
+            };
+            if full {
+                self.op(self.flush_writes(&ctx))?;
+            }
         }
         let mut s = ctx.st.lock().unwrap();
         s.size = s.size.max(offset + len as u64);
@@ -824,6 +942,10 @@ impl FileSystemInterface for Fs {
     }
 
     fn flush(&self, ctx: Self::FileContext) -> Result<FileInfo, NTSTATUS> {
+        debug(|| format!("flush {}", ctx.path.lock().unwrap()));
+        if !ctx.junk {
+            self.op(self.flush_writes(&ctx))?;
+        }
         self.get_file_info(ctx)
     }
 
@@ -841,42 +963,63 @@ impl FileSystemInterface for Fs {
         write: u64,
         _change: u64,
     ) -> Result<FileInfo, NTSTATUS> {
+        debug(|| format!("set_basic_info {} write {write}", ctx.path.lock().unwrap()));
         // Copies set the original's modified time: keep it on the device too.
         if let Some(t) = from_filetime(write) {
             ctx.st.lock().unwrap().mtime = t;
             let path = ctx.path.lock().unwrap().clone();
             if !ctx.junk && !self.fixed(&path) {
-                let backing = {
+                // Copies set the time once the data's written: send it now, so a failure shows
+                // up here (where Windows still hears about it) and the time isn't changed after.
+                self.op(self.flush_writes(&ctx))?;
+                let now = {
                     let mut st = self.st();
-                    if let Some(p) = st.pending.get_mut(&path) {
-                        p.mtime = Some(t);
-                    }
                     st.stats.remove(&path);
-                    st.backing(&path)
+                    match st.pending.get_mut(&path) {
+                        // Still being written: it's set once the file is moved into place.
+                        Some(p) => {
+                            p.mtime = Some(t);
+                            None
+                        }
+                        None => Some(path.clone()),
+                    }
                 };
-                // Older iOS versions may not support setting it; that's not worth failing over.
-                let _ = self.op(self.on(Use::Meta, &backing, async |d, r, _| {
-                    d.set_modified(r, t).await.ok();
-                    Ok(())
-                }));
+                if let Some(path) = now {
+                    // Older iOS versions may not support setting it; that's not worth failing over.
+                    let _ = self.op(self.on(Use::Meta, &path, async |d, r, _| {
+                        d.set_modified(r, t).await.ok();
+                        Ok(())
+                    }));
+                }
             }
         }
         self.get_file_info(ctx)
     }
 
     fn set_file_size(&self, ctx: Self::FileContext, new_size: u64, set_allocation_size: bool) -> Result<FileInfo, NTSTATUS> {
+        debug(|| format!("set_file_size {} {new_size} alloc {set_allocation_size}", ctx.path.lock().unwrap()));
         if !set_allocation_size {
-            if !ctx.junk {
-                self.op(self.with_fd(&ctx, true, async |afc, fd, pos| {
-                    fd::set_size(afc, fd, new_size).await?;
-                    Ok(((), pos))
-                }))?;
-                let path = ctx.path.lock().unwrap().clone();
-                self.st().stats.remove(&path);
+            let growing = new_size >= ctx.st.lock().unwrap().size;
+            if growing {
+                // Copies set the final size before writing: no need to make the device fill it.
+                let mut s = ctx.st.lock().unwrap();
+                s.grown = !ctx.junk;
+                s.size = new_size;
+            } else {
+                if !ctx.junk {
+                    self.op(self.flush_writes(&ctx))?;
+                    self.op(self.with_fd(&ctx, true, async |afc, fd, pos| {
+                        fd::set_size(afc, fd, new_size).await?;
+                        Ok(((), pos))
+                    }))?;
+                    let path = ctx.path.lock().unwrap().clone();
+                    self.st().stats.remove(&path);
+                }
+                let mut s = ctx.st.lock().unwrap();
+                s.dev_size = new_size;
+                s.size = new_size;
+                s.rcache = None;
             }
-            let mut s = ctx.st.lock().unwrap();
-            s.size = new_size;
-            s.rcache = None;
         }
         self.get_file_info(ctx)
     }

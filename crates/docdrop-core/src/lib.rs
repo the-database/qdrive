@@ -30,7 +30,8 @@ pub mod fd;
 
 const LABEL: &str = "docdrop";
 const DOCS: &str = "/Documents";
-const CHUNK: usize = 1024 * 1024;
+/// How much a copy sends or fetches at a time (as several packets in flight).
+const BURST: usize = 8 * 1024 * 1024;
 /// Suffix of the hidden temp name a file is written under before it's renamed into place.
 pub const PART_SUFFIX: &str = ".docdrop-part";
 /// Windows / macOS clutter that never gets sent.
@@ -217,7 +218,7 @@ impl Device {
         let afc = ha.vend_documents(bundle_id.to_string()).await.with_context(|| {
             format!("couldn't open {bundle_id}'s Documents. Is it installed, and does it turn on file sharing?")
         })?;
-        Ok(Docs { afc })
+        Ok(Docs { afc, made: BTreeSet::new() })
     }
 }
 
@@ -236,6 +237,9 @@ pub struct Entry {
 
 pub struct Docs {
     afc: AfcClient,
+    /// Folders known to exist (made or seen by `mkdir_all`). Forgotten on anything that could
+    /// delete or move one.
+    made: BTreeSet<String>,
 }
 
 /// Checks a Documents-relative path and turns it into an AFC path.
@@ -272,6 +276,7 @@ pub fn afc_error(e: &anyhow::Error) -> Option<&idevice::afc::errors::AfcError> {
 impl Docs {
     /// The underlying AFC connection, for callers that need file handles (the mount).
     pub fn raw(&mut self) -> &mut AfcClient {
+        self.made.clear();
         &mut self.afc
     }
 
@@ -348,20 +353,30 @@ impl Docs {
 
     /// Creates a folder and any missing parents. Fine if it already exists.
     pub async fn mkdir_all(&mut self, dir: &str) -> Result<()> {
+        let dir = dir.trim_matches('/');
+        // Copying a folder asks for the same parents over and over.
+        if dir.is_empty() || self.made.contains(dir) {
+            return Ok(());
+        }
         let mut cur = String::new();
-        for part in dir.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
             cur = join(&cur, part);
+            if self.made.contains(&cur) {
+                continue;
+            }
             match self.stat(&cur).await? {
                 Some(e) if e.is_dir => {}
                 Some(_) => bail!("{cur} is a file, not a folder"),
                 None => self.afc.mk_dir(abs(&cur)?).await.with_context(|| format!("create folder {cur}"))?,
             }
+            self.made.insert(cur.clone());
         }
         Ok(())
     }
 
     /// Deletes a file, or a folder with everything in it.
     pub async fn remove(&mut self, path: &str) -> Result<()> {
+        self.made.clear();
         if path.trim_matches('/').is_empty() {
             bail!("refusing to delete the whole Documents folder");
         }
@@ -381,6 +396,7 @@ impl Docs {
     }
 
     pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.made.clear();
         if self.stat(from).await?.is_none() {
             bail!("{from} doesn't exist");
         }
@@ -412,34 +428,49 @@ impl Docs {
         let part = join(dir, &format!(".{name}{PART_SUFFIX}"));
 
         let mut src = tokio::fs::File::open(local).await.with_context(|| local.display().to_string())?;
-        let mut fd = self.afc.open(abs(&part)?, AfcFopenMode::WrOnly).await.with_context(|| format!("create {part}"))?;
-        let mut buf = vec![0u8; CHUNK];
+        let f = fd::open(&mut self.afc, &abs(&part)?, AfcFopenMode::WrOnly).await.with_context(|| format!("create {part}"))?;
+        let mut buf = vec![0u8; BURST];
         let res: Result<bool> = async {
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                let n = src.read(&mut buf).await?;
+                // Fill the buffer, so each burst to the device is as big as it can be.
+                let mut n = 0;
+                while n < buf.len() {
+                    let got = src.read(&mut buf[n..]).await?;
+                    if got == 0 {
+                        break;
+                    }
+                    n += got;
+                }
                 if n == 0 {
                     return Ok(true);
                 }
-                fd.write_all(&buf[..n]).await?;
+                fd::write_burst(&mut self.afc, f, &buf[..n]).await?;
                 on_bytes(n as u64);
             }
         }
         .await;
-        let _ = fd.flush().await;
-        let closed = fd.close().await;
+        let closed = fd::close(&mut self.afc, f).await;
         let finished = res?;
         closed?;
         if !finished {
             self.afc.remove(abs(&part)?).await.ok();
             bail!(Cancelled);
         }
-        if self.stat(remote).await?.is_some() {
+        // A move replaces a file already there; a folder in the way has to go first.
+        if self.afc.rename(abs(&part)?, abs(remote)?).await.is_err() {
+            self.made.clear();
             self.afc.remove_all(abs(remote)?).await.with_context(|| format!("replace {remote}"))?;
+            self.afc.rename(abs(&part)?, abs(remote)?).await.with_context(|| format!("finish {remote}"))?;
         }
-        self.afc.rename(abs(&part)?, abs(remote)?).await.with_context(|| format!("finish {remote}"))?;
+        // Keep the file's date, as copying in Explorer does.
+        if let Ok(t) = std::fs::metadata(local).and_then(|m| m.modified()) {
+            if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                self.set_modified(remote, d.as_secs() as i64).await.ok();
+            }
+        }
         Ok(())
     }
 
@@ -457,24 +488,25 @@ impl Docs {
         }
         let name = local.file_name().ok_or_else(|| anyhow!("bad target {}", local.display()))?;
         let part = local.with_file_name(format!(".{}{PART_SUFFIX}", name.to_string_lossy()));
-        let mut fd = self.afc.open(abs(remote)?, AfcFopenMode::RdOnly).await.with_context(|| format!("open {remote}"))?;
+        let f = fd::open(&mut self.afc, &abs(remote)?, AfcFopenMode::RdOnly).await.with_context(|| format!("open {remote}"))?;
         let mut dst = tokio::fs::File::create(&part).await.with_context(|| part.display().to_string())?;
-        let mut buf = vec![0u8; CHUNK];
         let res: Result<bool> = async {
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                let n = fd.read(&mut buf).await?;
-                if n == 0 {
+                let data = fd::read_burst(&mut self.afc, f, BURST).await?;
+                if !data.is_empty() {
+                    dst.write_all(&data).await?;
+                    on_bytes(data.len() as u64);
+                }
+                if data.len() < BURST {
                     return Ok(true);
                 }
-                dst.write_all(&buf[..n]).await?;
-                on_bytes(n as u64);
             }
         }
         .await;
-        let closed = fd.close().await.map_err(anyhow::Error::from);
+        let closed = fd::close(&mut self.afc, f).await.map_err(anyhow::Error::from);
         dst.flush().await.ok();
         drop(dst);
         let finished = match (res, closed) {
