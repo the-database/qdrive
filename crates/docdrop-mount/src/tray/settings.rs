@@ -151,3 +151,55 @@ pub fn set_startup(on: bool) {
         crate::log(&format!("couldn't change the start-with-Windows entry (error {r})"));
     }
 }
+
+// ---- the drive's icon in Explorer -------------------------------------------------------------
+
+use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+
+fn drive_key(letter: char) -> String {
+    format!(r"Software\Classes\Applications\Explorer.exe\Drives\{letter}")
+}
+
+/// Shows docdrop's icon on drive `letter` in Explorer, or stops showing it.
+pub fn drive_icon(letter: char, on: bool) {
+    let key = drive_key(letter);
+    unsafe {
+        if on {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let k = wide(&format!(r"{key}\DefaultIcon"));
+            let v = wide(&format!("{},0", exe.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), std::ptr::null(), REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32);
+        } else {
+            let k = wide(&key);
+            RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr());
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+    }
+}
+
+/// Removes drive icons left behind by a docdrop that didn't get to clean up.
+pub fn clear_drive_icons() {
+    for letter in 'D'..='Z' {
+        let k = wide(&format!(r"{}\DefaultIcon", drive_key(letter)));
+        let mut buf = [0u16; 1024];
+        let mut size = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                k.as_ptr(),
+                std::ptr::null(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            ) == ERROR_SUCCESS
+        };
+        if ok {
+            let v = String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]);
+            if v.to_ascii_lowercase().contains("docdrop-tray.exe") {
+                drive_icon(letter, false);
+            }
+        }
+    }
+}

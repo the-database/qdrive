@@ -8,7 +8,7 @@
 
 #![windows_subsystem = "windows"]
 
-mod icon;
+mod draw;
 mod settings;
 mod watch;
 
@@ -56,6 +56,10 @@ pub fn log(msg: &str) {
 }
 
 // ---- helpers ------------------------------------------------------------------------------------
+
+fn tray_icon(active: bool) -> tray_icon::Icon {
+    tray_icon::Icon::from_rgba(draw::pixels(32, active), 32, 32).expect("icon size")
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -232,6 +236,7 @@ fn main() {
 
 fn run(at_startup: bool) -> anyhow::Result<()> {
     let mut s = settings::load();
+    settings::clear_drive_icons();
     let (stx, srx): (_, Receiver<Status>) = channel();
     let tid = unsafe { GetCurrentThreadId() };
     let wake = move || unsafe {
@@ -242,7 +247,7 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
     let mut status = Status::Starting;
     let mut menus = Menus::build(&status, &s);
     let tray: TrayIcon = TrayIconBuilder::new()
-        .with_icon(icon::icon(false))
+        .with_icon(tray_icon(false))
         .with_tooltip(tooltip(&status))
         .with_menu(Box::new(menus.menu.clone()))
         .with_menu_on_left_click(false)
@@ -252,7 +257,7 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
         let m = Menus::build(status, s);
         tray.set_menu(Some(Box::new(m.menu.clone())));
         let _ = tray.set_tooltip(Some(tooltip(status)));
-        let _ = tray.set_icon(Some(icon::icon(!mounted(status).is_empty())));
+        let _ = tray.set_icon(Some(tray_icon(!mounted(status).is_empty())));
         m
     };
 

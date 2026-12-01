@@ -1,0 +1,60 @@
+name: Release
+
+# A v* tag builds the installer and attaches it to a draft release, to check and publish by hand.
+# Running it by hand just builds the installer as a workflow artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  WINFSP_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+  WINFSP_SHA256: 36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get WinFsp (bundled in the installer, and needed to build)
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP\winfsp.msi"
+          Invoke-WebRequest $env:WINFSP_URL -OutFile $msi
+          if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne $env:WINFSP_SHA256) { throw "WinFsp download doesn't match its checksum" }
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "WinFsp install failed ($($p.ExitCode))" }
+          "WINFSP_MSI=$msi" >> $env:GITHUB_ENV
+      - name: Version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "tag $env:GITHUB_REF_NAME doesn't match the version in Cargo.toml ($v)"
+          }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { throw "couldn't install Inno Setup" } }
+          & $iscc /Qp "/DAppVersion=$env:VERSION" "/DWinFspMsi=$env:WINFSP_MSI" installer\docdrop.iss
+          if ($LASTEXITCODE) { throw "installer build failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docdrop-${{ env.VERSION }}-setup
+          path: target/installer/*.exe
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create $env:GITHUB_REF_NAME (Get-Item target\installer\*.exe).FullName `
+            --draft --title "docdrop $env:VERSION" --notes "Download docdrop-$env:VERSION-setup.exe and run it."

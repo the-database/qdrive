@@ -1,7 +1,8 @@
-//! The tray icon, drawn in code: a tablet, gray when nothing is mounted and blue with a drop
-//! arrow when a device is.
+//! docdrop's icon, drawn in code at any size: a tablet, gray when nothing is mounted and blue
+//! with a drop arrow when a device is. Shapes are laid out on a 32-unit grid.
+//!
+//! Used by the tray, and by `examples/make-icon.rs` to write `assets/docdrop.ico`.
 
-const N: usize = 32;
 /// Samples per pixel side, for smooth edges.
 const SS: usize = 4;
 
@@ -23,18 +24,19 @@ fn in_tri(x: f32, y: f32, [a, b, c]: [(f32, f32); 3]) -> bool {
     !(neg && pos)
 }
 
-/// The icon's RGBA pixels, 32×32.
-pub fn pixels(active: bool) -> Vec<u8> {
+/// The icon's RGBA pixels, `n`×`n`.
+pub fn pixels(n: usize, active: bool) -> Vec<u8> {
     let body: Rgba = if active { [0x25, 0x63, 0xeb, 255] } else { [0x6b, 0x72, 0x80, 255] };
     let screen: Rgba = if active { [0xef, 0xf6, 0xff, 255] } else { [0xe5, 0xe7, 0xeb, 255] };
-    let mut out = vec![0u8; N * N * 4];
-    for py in 0..N {
-        for px in 0..N {
+    let mut out = vec![0u8; n * n * 4];
+    for py in 0..n {
+        for px in 0..n {
             let mut acc = [0f32; 4];
             for sy in 0..SS {
                 for sx in 0..SS {
-                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let k = 32.0 / n as f32;
+                    let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) * k;
+                    let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) * k;
                     let mut c: Option<Rgba> = None;
                     if in_rrect(x, y, (6.0, 1.5, 26.0, 30.5), 4.0) {
                         c = Some(body);
@@ -62,20 +64,16 @@ pub fn pixels(active: bool) -> Vec<u8> {
                     }
                 }
             }
-            let n = (SS * SS) as f32;
-            let a = acc[3] / n;
-            let i = (py * N + px) * 4;
+            let samples = (SS * SS) as f32;
+            let a = acc[3] / samples;
+            let i = (py * n + px) * 4;
             if a > 0.0 {
                 for k in 0..3 {
-                    out[i + k] = (acc[k] / n / a).round().clamp(0.0, 255.0) as u8;
+                    out[i + k] = (acc[k] / samples / a).round().clamp(0.0, 255.0) as u8;
                 }
                 out[i + 3] = (a * 255.0).round() as u8;
             }
         }
     }
     out
-}
-
-pub fn icon(active: bool) -> tray_icon::Icon {
-    tray_icon::Icon::from_rgba(pixels(active), N as u32, N as u32).expect("icon size")
 }

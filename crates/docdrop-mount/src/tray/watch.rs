@@ -10,11 +10,27 @@ use std::time::{Duration, Instant};
 use docdrop_core::DeviceEntry;
 use docdrop_mount::{Device, Link, Mount};
 
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 
 const POLL: Duration = Duration::from_secs(2);
 /// After a device fails to mount, wait this long before trying it again.
 const RETRY: Duration = Duration::from_secs(5);
+
+/// A mounted device; its drive shows docdrop's icon while it's mounted.
+struct Mounted(Mount);
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        settings::drive_icon(self.0.drive, false);
+    }
+}
+
+impl std::ops::Deref for Mounted {
+    type Target = Mount;
+    fn deref(&self) -> &Mount {
+        &self.0
+    }
+}
 
 pub enum Cmd {
     Settings(Settings),
@@ -92,7 +108,7 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
         Ok(rt) => rt,
         Err(e) => return crate::log(&format!("couldn't start the watcher: {e}")),
     };
-    let mut mounts: HashMap<String, Mount> = HashMap::new();
+    let mut mounts: HashMap<String, Mounted> = HashMap::new();
     let mut failed: HashMap<String, Failed> = HashMap::new();
     let mut last: Option<Status> = None;
     let mut first = true;
@@ -107,9 +123,7 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
                 settings = s;
                 if remount && !mounts.is_empty() {
                     crate::log("settings changed: remounting");
-                    for (_, m) in mounts.drain() {
-                        m.stop();
-                    }
+                    mounts.clear();
                 }
                 failed.clear();
             }
@@ -197,15 +211,21 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
         send(&status, &wake, &mut last, Status::Devices(list));
     }
 
-    for (_, m) in mounts.drain() {
-        m.stop();
-    }
+    mounts.clear();
 }
 
-fn try_mount(rt: &tokio::runtime::Runtime, d: &DeviceEntry, s: &Settings) -> anyhow::Result<Mount> {
+fn try_mount(rt: &tokio::runtime::Runtime, d: &DeviceEntry, s: &Settings) -> anyhow::Result<Mounted> {
     let device = rt.block_on(Device::open(Some(&d.udid), s.link))?;
-    let drive = docdrop_mount::free_drive(s.drive);
-    docdrop_mount::mount(device, s.app.as_deref(), drive)
+    let drive = docdrop_mount::free_drive(s.drive).ok_or_else(|| anyhow::anyhow!("no free drive letter"))?;
+    // The icon is set first so Explorer shows it from the moment the drive appears.
+    settings::drive_icon(drive, true);
+    match docdrop_mount::mount(device, s.app.as_deref(), Some(drive)) {
+        Ok(m) => Ok(Mounted(m)),
+        Err(e) => {
+            settings::drive_icon(drive, false);
+            Err(e)
+        }
+    }
 }
 
 fn send(tx: &Sender<Status>, wake: &impl Fn(), last: &mut Option<Status>, s: Status) {
