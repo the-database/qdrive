@@ -23,7 +23,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    DispatchMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MSG, MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
     PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_NULL, WM_QUIT,
 };
 
@@ -72,6 +72,29 @@ fn message_box(text: &str) {
     }
 }
 
+/// Opens Apple Devices' page in the Microsoft Store.
+fn open_store() {
+    let _ = std::process::Command::new("explorer.exe").arg(docdrop_core::APPLE_DEVICES_STORE).spawn();
+}
+
+/// Asks to open the Store when Apple's device software isn't installed. Only when started by
+/// hand (which includes right after installing): not as a popup at every sign-in.
+fn offer_apple_devices() {
+    let text = wide(
+        "docdrop needs Apple Devices, Apple's free app for iPads and iPhones on Windows. It brings \
+         the USB driver that lets docdrop reach your device.\n\n\
+         Open the Microsoft Store to get it now? Once it's installed, connect your iPad or iPhone \
+         and docdrop shows it as a drive.",
+    );
+    let caption = wide("docdrop");
+    let r = unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
+    };
+    if r == IDYES {
+        open_store();
+    }
+}
+
 pub fn open_drive(drive: char) {
     let _ = std::process::Command::new("explorer.exe").arg(format!("{drive}:\\")).spawn();
 }
@@ -93,6 +116,7 @@ struct Menus {
     menu: Menu,
     open: Vec<(MenuId, char)>,
     start_service: Option<MenuId>,
+    get_apple: Option<MenuId>,
     link: Vec<(MenuId, Link)>,
     explorer: MenuId,
     startup: MenuId,
@@ -106,10 +130,17 @@ impl Menus {
         let menu = Menu::new();
         let mut open = vec![];
         let mut start_service = None;
+        let mut get_apple = None;
         let info = |t: &str| MenuItem::new(t, false, None);
         match status {
             Status::Starting => {
                 let _ = menu.append(&info("Looking for devices…"));
+            }
+            Status::NotInstalled => {
+                let _ = menu.append(&info("docdrop needs Apple Devices (free)"));
+                let item = MenuItem::new("Get Apple Devices from the Microsoft Store…", true, None);
+                get_apple = Some(item.id().clone());
+                let _ = menu.append(&item);
             }
             Status::NoService => {
                 let _ = menu.append(&info("Apple Devices isn't running"));
@@ -171,6 +202,7 @@ impl Menus {
             menu,
             open,
             start_service,
+            get_apple,
             link,
             explorer: explorer.id().clone(),
             startup: startup.id().clone(),
@@ -184,6 +216,7 @@ impl Menus {
 fn tooltip(status: &Status) -> String {
     match status {
         Status::Starting => "docdrop: looking for devices".into(),
+        Status::NotInstalled => "docdrop needs Apple Devices: click to get it".into(),
         Status::NoService => "docdrop: Apple Devices isn't running".into(),
         Status::Devices(d) if d.is_empty() => "docdrop: no iPad or iPhone connected".into(),
         Status::Devices(d) => {
@@ -261,6 +294,10 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
         m
     };
 
+    if !at_startup && docdrop_core::apple_software() == docdrop_core::AppleSoftware::Missing {
+        offer_apple_devices();
+    }
+
     let mut seen = std::fs::metadata(settings::path()).and_then(|m| m.modified()).ok();
     'run: loop {
         unsafe {
@@ -288,6 +325,7 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
                     None if status == Status::NoService => {
                         let _ = cmd.send(Cmd::StartService);
                     }
+                    None if status == Status::NotInstalled => open_store(),
                     None => {}
                 }
             }
@@ -299,6 +337,8 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
                 break 'run;
             } else if let Some(&(_, c)) = menus.open.iter().find(|(i, _)| *i == id) {
                 open_drive(c);
+            } else if menus.get_apple.as_ref() == Some(&id) {
+                open_store();
             } else if menus.start_service.as_ref() == Some(&id) {
                 let _ = cmd.send(Cmd::StartService);
             } else if let Some(&(_, l)) = menus.link.iter().find(|(i, _)| *i == id) {

@@ -21,6 +21,7 @@ iPad (Q:)
 ## Install
 
 1. Install **Apple Devices** from the Microsoft Store (or iTunes). It brings Apple's USB driver.
+   If it's missing, docdrop says so and opens its Store page for you.
 2. Download `docdrop-…-setup.exe` from [Releases](https://github.com/the-database/docdrop/releases)
    and run it. It also installs [WinFsp](https://winfsp.dev), the driver that lets docdrop show a
    device as a drive.

@@ -51,6 +51,8 @@ pub struct Dev {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Starting,
+    /// None of Apple's device software (Apple Devices, iTunes) is installed.
+    NotInstalled,
     /// Apple's device service isn't answering.
     NoService,
     /// Connected devices (none: nothing plugged in).
@@ -128,7 +130,8 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
                 failed.clear();
             }
             Ok(Cmd::StartService) => {
-                if !rt.block_on(docdrop_core::service_running()) {
+                let installed = docdrop_core::apple_software() != docdrop_core::AppleSoftware::Missing;
+                if installed && !rt.block_on(docdrop_core::service_running()) {
                     crate::log("starting Apple Devices");
                     send(&status, &wake, &mut last, Status::Starting);
                     if let Err(e) = rt.block_on(docdrop_core::ensure_service(true)) {
@@ -146,7 +149,18 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
                     crate::log("Apple's device service stopped: unmounting");
                     mounts.clear();
                 }
-                send(&status, &wake, &mut last, Status::NoService);
+                let missing = docdrop_core::apple_software() == docdrop_core::AppleSoftware::Missing;
+                if !missing && last == Some(Status::NotInstalled) {
+                    // Just installed: open it once, which starts its device service (it starts
+                    // by itself at sign-in from then on).
+                    crate::log("Apple Devices was installed: starting it");
+                    send(&status, &wake, &mut last, Status::Starting);
+                    if let Err(e) = rt.block_on(docdrop_core::ensure_service(true)) {
+                        crate::log(&format!("couldn't start Apple Devices: {e:#}"));
+                    }
+                    continue;
+                }
+                send(&status, &wake, &mut last, if missing { Status::NotInstalled } else { Status::NoService });
                 continue;
             }
         };

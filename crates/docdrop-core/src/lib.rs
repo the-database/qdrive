@@ -41,19 +41,102 @@ const JUNK: [&str; 3] = ["thumbs.db", "desktop.ini", ".ds_store"];
 // Apple's device service
 // ---------------------------------------------------------------------------------------------
 
-/// The Store version of Apple Devices has no Windows service: its device process starts at
-/// sign-in (a startup task) or when Apple Devices is opened. Package family of that app.
-#[cfg(windows)]
+/// The Microsoft Store page of Apple Devices, the free app that brings Apple's USB driver and
+/// device service. docdrop can't reach a device without it (or iTunes).
+pub const APPLE_DEVICES_STORE: &str = "ms-windows-store://pdp/?productid=9NP83LWLPZ9K";
+
+/// Which of Apple's apps that bring the device service is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleSoftware {
+    /// Apple Devices from the Microsoft Store.
+    AppleDevices,
+    /// iTunes from the Microsoft Store.
+    ItunesStore,
+    /// iTunes from Apple's own installer (a Windows service, "Apple Mobile Device Service").
+    Itunes,
+    Missing,
+}
+
+/// Store app ids, used to open the app (which starts its device process).
 const APPLE_DEVICES_APP: &str = r"shell:AppsFolder\AppleInc.AppleDevices_nzyj5cx40ttqa!App";
+const ITUNES_APP: &str = r"shell:AppsFolder\AppleInc.iTunes_nzyj5cx40ttqa!iTunes";
+
+#[cfg(windows)]
+pub fn apple_software() -> AppleSoftware {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
+    use windows_sys::Win32::System::Services::{CloseServiceHandle, OpenSCManagerW, OpenServiceW};
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    // Installed for this user: asking for no names reports how many there are.
+    let has_package = |family: &str| {
+        let f = wide(family);
+        let (mut count, mut len) = (0u32, 0u32);
+        unsafe {
+            GetPackagesByPackageFamily(f.as_ptr(), &mut count, std::ptr::null_mut(), &mut len, std::ptr::null_mut());
+        }
+        count > 0
+    };
+    let has_service = |name: &str| unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001); // SC_MANAGER_CONNECT
+        if scm.is_null() {
+            return false;
+        }
+        let n = wide(name);
+        let svc = OpenServiceW(scm, n.as_ptr(), 0x0004); // SERVICE_QUERY_STATUS
+        let found = !svc.is_null();
+        if found {
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        found
+    };
+    // Debug builds only: lets the not-installed path be tested on a PC that has it.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DOCDROP_PRETEND_NO_APPLE").is_some() {
+        return AppleSoftware::Missing;
+    }
+    if has_package("AppleInc.AppleDevices_nzyj5cx40ttqa") {
+        AppleSoftware::AppleDevices
+    } else if has_package("AppleInc.iTunes_nzyj5cx40ttqa") {
+        AppleSoftware::ItunesStore
+    } else if has_service("Apple Mobile Device Service") {
+        AppleSoftware::Itunes
+    } else {
+        AppleSoftware::Missing
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apple_software() -> AppleSoftware {
+    AppleSoftware::Missing
+}
+
+/// Returned (as the error) when none of Apple's device software is installed.
+#[derive(Debug)]
+pub struct NotInstalled;
+
+impl std::fmt::Display for NotInstalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Apple Devices isn't installed. docdrop needs it for Apple's USB driver: get it free \
+             from the Microsoft Store (search \"Apple Devices\"), then open it once.",
+        )
+    }
+}
+
+impl std::error::Error for NotInstalled {}
 
 async fn mux() -> Result<UsbmuxdConnection> {
-    UsbmuxdConnection::default().await.map_err(|e| {
-        anyhow!(
-            "can't reach Apple's device service on 127.0.0.1:{} ({e}). Install \"Apple Devices\" \
-             from the Microsoft Store (or iTunes), or open it once so its device service starts.",
+    match UsbmuxdConnection::default().await {
+        Ok(c) => Ok(c),
+        Err(_) if apple_software() == AppleSoftware::Missing => Err(NotInstalled.into()),
+        Err(e) => Err(anyhow!(
+            "can't reach Apple's device service on 127.0.0.1:{} ({e}). Open Apple Devices once so \
+             its device service starts.",
             UsbmuxdAddr::DEFAULT_PORT
-        )
-    })
+        )),
+    }
 }
 
 /// Whether Apple's device service is answering.
@@ -62,20 +145,28 @@ pub async fn service_running() -> bool {
 }
 
 /// Makes sure Apple's device service is answering. If it isn't and `start` is set, opens the
-/// Apple Devices app (which starts it) and waits up to 20 s. Returns whether it had to start it.
+/// Store app that brings it (which starts it) and waits up to 20 s. Returns whether it had to
+/// start it. Fails with `NotInstalled` when there's nothing to start.
 pub async fn ensure_service(start: bool) -> Result<bool> {
     if service_running().await {
         return Ok(false);
     }
+    let app = match apple_software() {
+        AppleSoftware::Missing => bail!(NotInstalled),
+        AppleSoftware::AppleDevices => APPLE_DEVICES_APP,
+        AppleSoftware::ItunesStore => ITUNES_APP,
+        // A Windows service that should be running already: nothing to open.
+        AppleSoftware::Itunes => {
+            mux().await?;
+            return Ok(false);
+        }
+    };
     if !start {
         mux().await?;
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(APPLE_DEVICES_APP)
-            .spawn()
-            .context("couldn't open Apple Devices")?;
+        std::process::Command::new("explorer.exe").arg(app).spawn().context("couldn't open Apple Devices")?;
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(20) {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -84,6 +175,7 @@ pub async fn ensure_service(start: bool) -> Result<bool> {
             }
         }
     }
+    let _ = app;
     mux().await?;
     Ok(true)
 }
