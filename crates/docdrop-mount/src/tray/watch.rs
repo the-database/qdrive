@@ -17,18 +17,22 @@ const POLL: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(5);
 
 /// A mounted device; its drive shows docdrop's icon while it's mounted.
-struct Mounted(Mount);
+struct Mounted {
+    m: Mount,
+    /// Connected by USB at USB 2 speed though it supports USB 3: its cable or port holds it back.
+    slow_usb: bool,
+}
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        settings::drive_icon(self.0.drive, false);
+        settings::drive_icon(self.m.drive, false);
     }
 }
 
 impl std::ops::Deref for Mounted {
     type Target = Mount;
     fn deref(&self) -> &Mount {
-        &self.0
+        &self.m
     }
 }
 
@@ -41,11 +45,14 @@ pub enum Cmd {
 /// One connected device, as the tray shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dev {
+    pub udid: String,
     pub label: String,
     pub drive: Option<char>,
     pub wifi: bool,
     /// Why it isn't mounted.
     pub problem: Option<String>,
+    /// Running at USB 2 speed over a cable or port that can't do USB 3, though it could.
+    pub slow_usb: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,10 +195,11 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
             match try_mount(&rt, d, &settings) {
                 Ok(m) => {
                     crate::log(&format!(
-                        "mounted {} at {}: over {}",
+                        "mounted {} at {}: over {}{}",
                         m.label,
                         m.drive,
-                        if m.via_wifi { "Wi-Fi" } else { "USB" }
+                        if m.via_wifi { "Wi-Fi" } else { "USB" },
+                        if m.slow_usb { " at USB 2 speed, though it supports USB 3" } else { "" }
                     ));
                     if settings.open_explorer {
                         crate::open_drive(m.drive);
@@ -218,10 +226,24 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
 
         let mut list: Vec<Dev> = mounts
             .values()
-            .map(|m| Dev { label: m.label.clone(), drive: Some(m.drive), wifi: m.via_wifi, problem: None })
+            .map(|m| Dev {
+                udid: m.udid.clone(),
+                label: m.label.clone(),
+                drive: Some(m.drive),
+                wifi: m.via_wifi,
+                problem: None,
+                slow_usb: m.slow_usb,
+            })
             .collect();
         list.sort_by_key(|d| d.drive);
-        list.extend(failed.values().map(|f| Dev { label: f.label.clone(), drive: None, wifi: false, problem: Some(f.msg.clone()) }));
+        list.extend(failed.iter().map(|(udid, f)| Dev {
+            udid: udid.clone(),
+            label: f.label.clone(),
+            drive: None,
+            wifi: false,
+            problem: Some(f.msg.clone()),
+            slow_usb: false,
+        }));
         send(&status, &wake, &mut last, Status::Devices(list));
     }
 
@@ -234,7 +256,11 @@ fn try_mount(rt: &tokio::runtime::Runtime, d: &DeviceEntry, s: &Settings) -> any
     // The icon is set first so Explorer shows it from the moment the drive appears.
     settings::drive_icon(drive, true);
     match docdrop_mount::mount(device, s.app.as_deref(), Some(drive)) {
-        Ok(m) => Ok(Mounted(m)),
+        Ok(m) => {
+            let slow_usb = !m.via_wifi
+                && crate::usb::link(&m.udid).is_some_and(|l| l.supports_usb3 && !l.runs_usb3);
+            Ok(Mounted { m, slow_usb })
+        }
         Err(e) => {
             settings::drive_icon(drive, false);
             Err(e)

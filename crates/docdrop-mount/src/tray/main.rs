@@ -10,6 +10,7 @@
 
 mod draw;
 mod settings;
+mod usb;
 mod watch;
 
 use std::io::Write;
@@ -69,6 +70,41 @@ fn message_box(text: &str) {
     let (t, c) = (wide(text), wide("docdrop"));
     unsafe {
         MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+/// Shown under a device that's held back by its cable or port.
+const SLOW_USB_SHORT: &str = "USB 2 speed: a USB 3 cable or port copies 2\u{2013}3\u{d7} faster";
+
+/// Devices already told about their slow connection (one UDID a line), so it's said once.
+fn warned_path() -> PathBuf {
+    log_path().with_file_name("usb-warned.txt")
+}
+
+/// Explains, once per device, that its cable or port holds it back. In its own thread: the tray
+/// keeps working while the message is up.
+fn warn_slow_usb(devs: &[watch::Dev]) {
+    let warned = std::fs::read_to_string(warned_path()).unwrap_or_default();
+    for d in devs.iter().filter(|d| d.slow_usb && !warned.lines().any(|l| l.trim() == d.udid)) {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(warned_path())
+            .and_then(|mut f| writeln!(f, "{}", d.udid));
+        let text = format!(
+            "{} is connected at USB 2 speed, but it supports USB 3.\n\n\
+             Copies would be about 2\u{2013}3\u{d7} faster with a USB 3 cable (look for \"10Gbps\", \
+             \"USB 3.1\" or \"USB 3.2\", or a Thunderbolt or USB4 cable) in a USB 3 port. Many \
+             charging cables, including the one that comes with the device, are USB 2 only.\n\n\
+             docdrop works either way; this message won't show again for this device.",
+            d.label
+        );
+        std::thread::spawn(move || {
+            let (t, c) = (wide(&text), wide("docdrop"));
+            unsafe {
+                MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION);
+            }
+        });
     }
 }
 
@@ -168,6 +204,9 @@ impl Menus {
                             if !many {
                                 let _ = menu.append(&info(&format!("Connected over {how}")));
                             }
+                            if d.slow_usb {
+                                let _ = menu.append(&info(SLOW_USB_SHORT));
+                            }
                         }
                         (None, Some(p)) => {
                             let _ = menu.append(&info(&format!("{}: {p}", d.label)));
@@ -223,6 +262,7 @@ fn tooltip(status: &Status) -> String {
             let lines: Vec<String> = d
                 .iter()
                 .map(|d| match (d.drive, &d.problem) {
+                    (Some(c), _) if d.slow_usb => format!("{} on {c}: (USB 2 speed: try a USB 3 cable)", d.label),
                     (Some(c), _) => format!("{} on {c}:", d.label),
                     (None, Some(p)) => format!("{}: {p}", d.label),
                     _ => d.label.clone(),
@@ -314,6 +354,9 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
 
         let mut changed = false;
         while let Ok(st) = srx.try_recv() {
+            if let Status::Devices(devs) = &st {
+                warn_slow_usb(devs);
+            }
             status = st;
             changed = true;
         }
