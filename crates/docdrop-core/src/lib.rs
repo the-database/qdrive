@@ -24,6 +24,8 @@ use idevice::provider::UsbmuxdProvider;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub use idevice;
+
 const LABEL: &str = "docdrop";
 const DOCS: &str = "/Documents";
 const CHUNK: usize = 1024 * 1024;
@@ -245,7 +247,31 @@ fn is_part(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(PART_SUFFIX)
 }
 
+/// The AFC path of a Documents-relative path.
+pub fn afc_path(rel: &str) -> Result<String> {
+    abs(rel)
+}
+
+/// The AFC status code behind an error, if it came from the device's file service.
+pub fn afc_error(e: &anyhow::Error) -> Option<&idevice::afc::errors::AfcError> {
+    e.chain().find_map(|c| match c.downcast_ref::<idevice::IdeviceError>() {
+        Some(idevice::IdeviceError::Afc(a)) => Some(a),
+        _ => None,
+    })
+}
+
 impl Docs {
+    /// The underlying AFC connection, for callers that need file handles (the mount).
+    pub fn raw(&mut self) -> &mut AfcClient {
+        &mut self.afc
+    }
+
+    /// The device's storage (total, free) in bytes.
+    pub async fn space(&mut self) -> Result<(u64, u64)> {
+        let i = self.afc.get_device_info().await?;
+        Ok((i.total_bytes as u64, i.free_bytes as u64))
+    }
+
     /// What's in a folder, folders first, then by name. Hides docdrop's temp files.
     pub async fn list(&mut self, dir: &str) -> Result<Vec<Entry>> {
         let base = abs(dir)?;

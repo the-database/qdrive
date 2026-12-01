@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/docdrop-core", "crates/docdrop", "crates/docdrop-gui"]
+members = ["crates/docdrop-core", "crates/docdrop", "crates/docdrop-gui", "crates/docdrop-mount"]
+# docdrop-mount needs WinFsp installed to build (`cargo build -p docdrop-mount`).
+default-members = ["crates/docdrop-core", "crates/docdrop", "crates/docdrop-gui"]
 
 [workspace.package]
 version = "0.1.0"
