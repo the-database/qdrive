@@ -200,6 +200,13 @@ impl Device {
         Ok(out)
     }
 
+    /// The name the device was given ("Jo's iPad"), if it says.
+    pub async fn name(&self) -> Option<String> {
+        let mut ld = idevice::lockdown::LockdownClient::connect(&self.provider).await.ok()?;
+        let v = ld.get_value(Some("DeviceName"), None).await.ok()?;
+        v.as_string().map(str::to_string)
+    }
+
     /// Opens an app's Documents folder.
     pub async fn documents(&self, bundle_id: &str) -> Result<Docs> {
         let ha = HouseArrestClient::connect(&self.provider)

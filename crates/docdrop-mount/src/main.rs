@@ -1,8 +1,11 @@
-//! docdrop-mount (prototype): an iOS app's Documents folder as a drive letter in Explorer,
-//! through WinFsp. Every Windows file operation maps onto the device's AFC file service
-//! (the same thing `ifuse` does on Linux).
+//! docdrop-mount (prototype): an iPad or iPhone as a drive letter in Explorer, through WinFsp.
+//! The drive's root has a folder per app that turns on file sharing (like "On My iPad" in the
+//! Files app); each is that app's Documents folder. Every Windows file operation maps onto the
+//! device's AFC file service (the same thing `ifuse` does on Linux).
 //!
 //!   docdrop-mount [--app <name|bundle-id>] [--usb|--wifi] [--udid <udid>] [Y:]
+//!
+//! `--app` mounts just that app's Documents at the root instead.
 //!
 //! A file created from Windows is written under a hidden temp name and renamed into place when
 //! its last handle closes, so the app never sees a half-copied file.
@@ -21,6 +24,8 @@ use tokio::io::AsyncSeekExt;
 use winfsp_wrs::*;
 
 const CACHE_TTL: Duration = Duration::from_secs(1);
+/// How long the list of apps at the root is reused before asking the device again.
+const APPS_TTL: Duration = Duration::from_secs(30);
 /// Reads fetch at least this much, so apps reading in small pieces don't pay a device round
 /// trip per piece.
 const READ_AHEAD: usize = 2 * 1024 * 1024;
@@ -57,34 +62,37 @@ fn run() -> Result<()> {
     winfsp_wrs::init().map_err(|e| anyhow!("{e}. Install WinFsp: winget install WinFsp.WinFsp"))?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
 
-    let (device, bundle, name, docs) = rt.block_on(async {
+    let (device, single, label, apps) = rt.block_on(async {
         core::ensure_service(true).await?;
         let dev = Device::open(udid.as_deref(), link).await?;
         let apps = dev.shared_apps().await?;
-        let pick = match &app {
-            Some(w) => apps
-                .iter()
-                .find(|a| a.bundle_id.eq_ignore_ascii_case(w) || a.name.eq_ignore_ascii_case(w))
-                .with_context(|| format!("no app {w:?} with file sharing on the device"))?,
-            None => apps
-                .iter()
-                .find(|a| !a.bundle_id.starts_with("com.apple."))
-                .or(apps.first())
-                .context("no apps on the device turn on file sharing")?,
+        let (single, label) = match &app {
+            Some(w) => {
+                let a = apps
+                    .iter()
+                    .find(|a| a.bundle_id.eq_ignore_ascii_case(w) || a.name.eq_ignore_ascii_case(w))
+                    .with_context(|| format!("no app {w:?} with file sharing on the device"))?;
+                // Check it opens before mounting.
+                dev.documents(&a.bundle_id).await?;
+                (Some(a.bundle_id.clone()), a.name.clone())
+            }
+            None => (None, dev.name().await.unwrap_or_else(|| "iPad".into())),
         };
-        let docs = dev.documents(&pick.bundle_id).await?;
-        anyhow::Ok((dev, pick.bundle_id.clone(), pick.name.clone(), docs))
+        anyhow::Ok((dev, single, label, app_dirs(&apps)))
     })?;
 
-    let label: String = name.chars().take(32).collect();
+    let label: String = label.chars().take(32).collect();
     let fs = Fs {
         rt,
         sd: SecurityDescriptor::from_wstr(&U16CString::from_str(SDDL).unwrap()).map_err(|e| anyhow!(e))?,
-        label,
+        label: label.clone(),
         inner: Mutex::new(Inner {
-            docs: Some(docs),
+            conns: HashMap::new(),
             device: device.clone(),
-            bundle: bundle.clone(),
+            single: single.clone(),
+            apps,
+            apps_at: Instant::now(),
+            started: now_unix(),
             pending: HashMap::new(),
             stats: HashMap::new(),
             dirs: HashMap::new(),
@@ -112,7 +120,11 @@ fn run() -> Result<()> {
     let mounted = FileSystem::start(params, mountpoint.as_deref(), fs)
         .map_err(|s| anyhow!("couldn't mount (NTSTATUS {s:#x}); is that drive letter free?"))?;
     println!(
-        "Mounted {name} ({bundle}) from {} over {} at {}. Ctrl+C to unmount.",
+        "Mounted {} from {} over {} at {}. Ctrl+C to unmount.",
+        match &single {
+            Some(b) => format!("{label} ({b})"),
+            None => format!("{label}'s shared apps"),
+        },
         device.udid,
         if device.via_wifi { "Wi-Fi" } else { "USB" },
         drive.as_deref().unwrap_or("the next free drive letter")
@@ -129,10 +141,44 @@ struct Pending {
     refs: usize,
 }
 
-struct Inner {
-    docs: Option<Docs>,
-    device: Device,
+/// A folder at the drive's root: one app's Documents.
+struct AppDir {
+    folder: String,
     bundle: String,
+}
+
+/// Folder names for apps: their display names, made safe for Windows, and unique.
+fn app_dirs(apps: &[core::App]) -> Vec<AppDir> {
+    let mut out: Vec<AppDir> = vec![];
+    for a in apps {
+        let clean: String =
+            a.name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+        let mut folder = clean.trim().trim_end_matches('.').to_string();
+        if folder.is_empty() {
+            folder = a.bundle_id.clone();
+        }
+        if out.iter().any(|d| d.folder.eq_ignore_ascii_case(&folder)) {
+            folder = format!("{folder} ({})", a.bundle_id);
+        }
+        out.push(AppDir { folder, bundle: a.bundle_id.clone() });
+    }
+    out
+}
+
+fn afc_err(e: AfcError) -> anyhow::Error {
+    anyhow::Error::from(docdrop_core::idevice::IdeviceError::Afc(e))
+}
+
+struct Inner {
+    /// One connection per app, opened the first time it's used: bundle id → Documents.
+    conns: HashMap<String, Docs>,
+    device: Device,
+    /// Set when one app's Documents is mounted at the root (`--app`).
+    single: Option<String>,
+    apps: Vec<AppDir>,
+    apps_at: Instant,
+    /// Shown as the time of the root and app folders.
+    started: i64,
     /// Real path → temp file it's being written to.
     pending: HashMap<String, Pending>,
     stats: HashMap<String, (Instant, Option<Entry>)>,
@@ -141,11 +187,39 @@ struct Inner {
 }
 
 impl Inner {
-    async fn docs(&mut self) -> Result<&mut Docs> {
-        if self.docs.is_none() {
-            self.docs = Some(self.device.documents(&self.bundle).await?);
+    /// Which app a drive path belongs to, and the path inside its Documents.
+    /// "yosh/Manga/v01.cbz" → (dev.thedatabase.yosh, "Manga/v01.cbz").
+    fn route(&self, path: &str) -> Option<(String, String)> {
+        if let Some(b) = &self.single {
+            return Some((b.clone(), path.to_string()));
         }
-        Ok(self.docs.as_mut().unwrap())
+        let (app, rest) = path.split_once('/').unwrap_or((path, ""));
+        let d = self.apps.iter().find(|d| d.folder == app)?;
+        Some((d.bundle.clone(), rest.to_string()))
+    }
+
+    /// The root, or an app's folder at the root: they can't be renamed or deleted, and nothing
+    /// can be created beside the app folders.
+    fn fixed(&self, path: &str) -> bool {
+        path.is_empty() || (self.single.is_none() && !path.contains('/'))
+    }
+
+    /// The connection for the app `path` is in, and the path inside its Documents.
+    async fn at(&mut self, path: &str) -> Result<(&mut Docs, String)> {
+        let (bundle, rest) = self.route(path).ok_or_else(|| afc_err(AfcError::ObjectNotFound))?;
+        if !self.conns.contains_key(&bundle) {
+            let d = self.device.documents(&bundle).await?;
+            self.conns.insert(bundle.clone(), d);
+        }
+        Ok((self.conns.get_mut(&bundle).unwrap(), rest))
+    }
+
+    async fn refresh_apps(&mut self) -> Result<()> {
+        if self.single.is_none() && self.apps_at.elapsed() >= APPS_TTL {
+            self.apps = app_dirs(&self.device.shared_apps().await?);
+            self.apps_at = Instant::now();
+        }
+        Ok(())
     }
 
     /// The device path that holds `path`'s data: its temp file while it's being written.
@@ -159,14 +233,24 @@ impl Inner {
         self.dirs.remove(parent(path));
     }
 
+    fn folder(&self, name: &str) -> Entry {
+        Entry { name: name.to_string(), is_dir: true, size: 0, modified: self.started }
+    }
+
     async fn stat(&mut self, path: &str) -> Result<Option<Entry>> {
         if let Some((t, e)) = self.stats.get(path) {
             if t.elapsed() < CACHE_TTL {
                 return Ok(e.clone());
             }
         }
+        if self.fixed(path) && self.single.is_none() {
+            // The root and the app folders are made up here; no need to reach the device.
+            let known = path.is_empty() || self.apps.iter().any(|d| d.folder == path);
+            return Ok(known.then(|| self.folder(base(path))));
+        }
         let backing = self.backing(path);
-        let mut e = self.docs().await?.stat(&backing).await?;
+        let (docs, r) = self.at(&backing).await?;
+        let mut e = docs.stat(&r).await?;
         if let Some(e) = &mut e {
             e.name = base(path).to_string();
         }
@@ -180,14 +264,25 @@ impl Inner {
                 return Ok(v.clone());
             }
         }
-        let mut v = self.docs().await?.list(dir).await?;
+        if dir.is_empty() && self.single.is_none() {
+            self.refresh_apps().await?;
+            let v: Vec<Entry> = self.apps.iter().map(|d| self.folder(&d.folder)).collect();
+            for e in &v {
+                self.stats.insert(e.name.clone(), (Instant::now(), Some(e.clone())));
+            }
+            self.dirs.insert(String::new(), (Instant::now(), v.clone()));
+            return Ok(v);
+        }
+        let (docs, r) = self.at(dir).await?;
+        let mut v = docs.list(&r).await?;
         // Files being written show under their real names.
         let pend: Vec<(String, String)> =
             self.pending.iter().filter(|(p, _)| parent(p) == dir).map(|(p, x)| (p.clone(), x.part.clone())).collect();
         for (real, part) in pend {
             let name = base(&real).to_string();
             if !v.iter().any(|e| e.name == name) {
-                if let Some(mut e) = self.docs().await?.stat(&part).await? {
+                let (docs, r) = self.at(&part).await?;
+                if let Some(mut e) = docs.stat(&r).await? {
                     e.name = name;
                     v.push(e);
                 }
@@ -273,7 +368,7 @@ fn status(inner: &mut Inner, e: anyhow::Error) -> NTSTATUS {
         Some(_) => STATUS_IO_DEVICE_ERROR,
         None => {
             eprintln!("device error: {e:#}");
-            inner.docs = None;
+            inner.conns.clear();
             inner.stats.clear();
             inner.dirs.clear();
             STATUS_DEVICE_NOT_CONNECTED
@@ -294,9 +389,10 @@ async fn ensure_fd(inner: &mut Inner, h: &Handle, write: bool) -> Result<u64> {
         }
         close_fd(inner, fd, &path).await?;
     }
-    let backing = core::afc_path(&inner.backing(&path))?;
+    let backing = inner.backing(&path);
+    let (docs, r) = inner.at(&backing).await?;
     let mode = if write { AfcFopenMode::Rw } else { AfcFopenMode::RdOnly };
-    let fd = inner.docs().await?.raw().open(backing, mode).await?.as_raw_fd();
+    let fd = docs.raw().open(core::afc_path(&r)?, mode).await?.as_raw_fd();
     let mut s = h.st.lock().unwrap();
     s.fd = Some(fd);
     s.fd_write = write;
@@ -312,7 +408,7 @@ fn release(f: FileDescriptor<'_>) {
 }
 
 async fn close_fd(inner: &mut Inner, fd: u64, path: &str) -> Result<()> {
-    let afc = inner.docs().await?.raw();
+    let afc = inner.at(path).await?.0.raw();
     // SAFETY: `fd` came from `open` on this same AFC connection and hasn't been closed.
     let f = unsafe { FileDescriptor::new(afc, fd, path.to_string()) };
     f.close().await?;
@@ -356,7 +452,15 @@ impl FileSystemInterface for Fs {
                     return Ok(s);
                 }
             }
-            let s = i.docs().await?.space().await.unwrap_or((0, 0));
+            // Free space is the device's, the same through any app's connection.
+            let via = match (&i.single, i.conns.keys().next()) {
+                (Some(_), _) => Some(String::new()),
+                (None, Some(b)) => i.apps.iter().find(|d| &d.bundle == b).map(|d| d.folder.clone()),
+                (None, None) => None,
+            }
+            .or_else(|| i.apps.first().map(|d| d.folder.clone()));
+            let Some(via) = via else { return Ok((0, 0)) };
+            let s = i.at(&via).await?.0.space().await.unwrap_or((0, 0));
             i.space = Some((Instant::now(), s));
             Ok(s)
         })?;
@@ -414,17 +518,22 @@ impl FileSystemInterface for Fs {
         let path = rel(file_name);
         let is_dir = cfi.create_options.is(CreateOptions::FILE_DIRECTORY_FILE);
         let now = now_unix();
+        if self.inner.lock().unwrap().fixed(&path) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
         let fd = self.op(async |i| {
             if i.stat(&path).await?.is_some() {
-                return Err(anyhow::Error::from(docdrop_core::idevice::IdeviceError::Afc(AfcError::ObjectExists)));
+                return Err(afc_err(AfcError::ObjectExists));
             }
             i.forget(&path);
+            let (docs, r) = i.at(&path).await?;
             if is_dir {
-                i.docs().await?.mkdir_all(&path).await?;
+                docs.mkdir_all(&r).await?;
                 return Ok(None);
             }
             let part = join(parent(&path), &format!(".{}{PART_SUFFIX}", base(&path)));
-            let fd = i.docs().await?.raw().open(core::afc_path(&part)?, AfcFopenMode::Wr).await?.as_raw_fd();
+            let part_r = join(parent(&r), &format!(".{}{PART_SUFFIX}", base(&r)));
+            let fd = docs.raw().open(core::afc_path(&part_r)?, AfcFopenMode::Wr).await?.as_raw_fd();
             i.pending.insert(path.clone(), Pending { part, refs: 1 });
             Ok(Some(fd))
         })?;
@@ -446,7 +555,7 @@ impl FileSystemInterface for Fs {
         self.op(async |i| {
             let fd = ensure_fd(i, &ctx, true).await?;
             let path = ctx.path.lock().unwrap().clone();
-            let afc = i.docs().await?.raw();
+            let afc = i.at(&path).await?.0.raw();
             let mut f = unsafe { FileDescriptor::new(afc, fd, path.clone()) };
             let r = f.set_size(0).await;
             release(f);
@@ -473,11 +582,13 @@ impl FileSystemInterface for Fs {
             if let Some(fd) = fd {
                 close_fd(i, fd, &path).await?;
             }
-            if flags.is(CleanupFlags::DELETE) {
+            if flags.is(CleanupFlags::DELETE) && !i.fixed(&path) {
                 if let Some(p) = i.pending.remove(&path) {
-                    i.docs().await?.raw().remove(core::afc_path(&p.part)?).await.ok();
+                    let (docs, r) = i.at(&p.part).await?;
+                    docs.raw().remove(core::afc_path(&r)?).await.ok();
                 } else {
-                    i.docs().await?.remove(&path).await?;
+                    let (docs, r) = i.at(&path).await?;
+                    docs.remove(&r).await?;
                 }
                 i.forget(&path);
                 return Ok(());
@@ -493,8 +604,10 @@ impl FileSystemInterface for Fs {
                 if done {
                     // Last handle on a new file: move it into place.
                     let p = i.pending.remove(&path).unwrap();
-                    let (from, to) = (core::afc_path(&p.part)?, core::afc_path(&path)?);
-                    let afc = i.docs().await?.raw();
+                    let from = core::afc_path(&i.at(&p.part).await?.1)?;
+                    let (docs, to) = i.at(&path).await?;
+                    let to = core::afc_path(&to)?;
+                    let afc = docs.raw();
                     afc.remove_all(to.clone()).await.ok();
                     afc.rename(from, to).await?;
                     i.forget(&path);
@@ -533,7 +646,7 @@ impl FileSystemInterface for Fs {
             let fd = ensure_fd(i, &ctx, false).await?;
             let path = ctx.path.lock().unwrap().clone();
             let at = ctx.st.lock().unwrap().pos;
-            let afc = i.docs().await?.raw();
+            let afc = i.at(&path).await?.0.raw();
             let mut f = unsafe { FileDescriptor::new(afc, fd, path) };
             let r = async {
                 if at != Some(offset) {
@@ -573,7 +686,7 @@ impl FileSystemInterface for Fs {
                 s.rcache = None;
                 s.pos
             };
-            let afc = i.docs().await?.raw();
+            let afc = i.at(&path).await?.0.raw();
             let mut f = unsafe { FileDescriptor::new(afc, fd, path.clone()) };
             let r = async {
                 if at != Some(offset) {
@@ -620,7 +733,7 @@ impl FileSystemInterface for Fs {
             self.op(async |i| {
                 let fd = ensure_fd(i, &ctx, true).await?;
                 let path = ctx.path.lock().unwrap().clone();
-                let afc = i.docs().await?.raw();
+                let afc = i.at(&path).await?.0.raw();
                 let mut f = unsafe { FileDescriptor::new(afc, fd, path.clone()) };
                 let r = f.set_size(new_size).await;
                 release(f);
@@ -636,10 +749,13 @@ impl FileSystemInterface for Fs {
     }
 
     fn can_delete(&self, ctx: Self::FileContext, _file_name: &U16CStr) -> Result<(), NTSTATUS> {
+        let path = ctx.path.lock().unwrap().clone();
+        if self.inner.lock().unwrap().fixed(&path) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
         if !ctx.is_dir {
             return Ok(());
         }
-        let path = ctx.path.lock().unwrap().clone();
         let empty = self.op(async |i| {
             i.dirs.remove(&path);
             Ok(i.list(&path).await?.is_empty())
@@ -655,20 +771,33 @@ impl FileSystemInterface for Fs {
         replace_if_exists: bool,
     ) -> Result<(), NTSTATUS> {
         let (from, to) = (rel(file_name), rel(new_file_name));
+        {
+            let i = self.inner.lock().unwrap();
+            if i.fixed(&from) || i.fixed(&to) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            // Each app's Documents is its own sandbox: Explorer copies and deletes instead.
+            if i.route(&from).map(|r| r.0) != i.route(&to).map(|r| r.0) {
+                return Err(STATUS_NOT_SAME_DEVICE);
+            }
+        }
         self.op(async |i| {
             i.forget(&from);
             i.forget(&to);
             if i.stat(&to).await?.is_some() {
                 if !replace_if_exists {
-                    return Err(anyhow::Error::from(docdrop_core::idevice::IdeviceError::Afc(AfcError::ObjectExists)));
+                    return Err(afc_err(AfcError::ObjectExists));
                 }
-                i.docs().await?.raw().remove_all(core::afc_path(&to)?).await?;
+                let (docs, r) = i.at(&to).await?;
+                docs.raw().remove_all(core::afc_path(&r)?).await?;
             }
             if let Some(p) = i.pending.remove(&from) {
                 // Still being written: it keeps its temp file, under the new name.
                 i.pending.insert(to.clone(), p);
             } else {
-                i.docs().await?.raw().rename(core::afc_path(&from)?, core::afc_path(&to)?).await?;
+                let from_r = core::afc_path(&i.at(&from).await?.1)?;
+                let (docs, to_r) = i.at(&to).await?;
+                docs.raw().rename(from_r, core::afc_path(&to_r)?).await?;
             }
             i.forget(&from);
             i.forget(&to);
