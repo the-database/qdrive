@@ -1,7 +1,7 @@
-//! docdrop-tray: sits in the notification area and mounts an iPad or iPhone as a drive whenever
+//! qdrive-tray: sits in the notification area and mounts an iPad or iPhone as a drive whenever
 //! one is connected, with a folder per app that shares files. Unplugging unmounts it.
 //!
-//!   docdrop-tray [--startup]
+//!   qdrive-tray [--startup]
 //!
 //! `--startup` is how Windows starts it at sign-in: it then doesn't open Apple Devices to start
 //! its device service (its own startup task does that).
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 
-use docdrop_mount::Link;
+use qdrive_mount::Link;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -37,7 +37,7 @@ static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 fn log_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("docdrop").join("docdrop.log")
+    base.join("qdrive").join("qdrive.log")
 }
 
 fn open_log() {
@@ -67,7 +67,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn message_box(text: &str) {
-    let (t, c) = (wide(text), wide("docdrop"));
+    let (t, c) = (wide(text), wide("qdrive"));
     unsafe {
         MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
     }
@@ -98,11 +98,11 @@ fn warn_slow_usb(devs: &[watch::Dev]) {
              Copies would be about 2\u{2013}3\u{d7} faster with a USB 3 cable (look for \"10Gbps\", \
              \"USB 3.1\" or \"USB 3.2\", or a Thunderbolt or USB4 cable) in a USB 3 port. Many \
              charging cables, including the one that comes with the device, are USB 2 only.\n\n\
-             docdrop works either way; this message won't show again for this device.",
+             qdrive works either way; this message won't show again for this device.",
             d.label
         );
         std::thread::spawn(move || {
-            let (t, c) = (wide(&text), wide("docdrop"));
+            let (t, c) = (wide(&text), wide("qdrive"));
             unsafe {
                 MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION);
             }
@@ -112,19 +112,19 @@ fn warn_slow_usb(devs: &[watch::Dev]) {
 
 /// Opens Apple Devices' page in the Microsoft Store.
 fn open_store() {
-    let _ = std::process::Command::new("explorer.exe").arg(docdrop_core::APPLE_DEVICES_STORE).spawn();
+    let _ = std::process::Command::new("explorer.exe").arg(qdrive_core::APPLE_DEVICES_STORE).spawn();
 }
 
 /// Asks to open the Store when Apple's device software isn't installed. Only when started by
 /// hand (which includes right after installing): not as a popup at every sign-in.
 fn offer_apple_devices() {
     let text = wide(
-        "docdrop needs Apple Devices, Apple's free app for iPads and iPhones on Windows. It brings \
-         the USB driver that lets docdrop reach your device.\n\n\
+        "qdrive needs Apple Devices, Apple's free app for iPads and iPhones on Windows. It brings \
+         the USB driver that lets qdrive reach your device.\n\n\
          Open the Microsoft Store to get it now? Once it's installed, connect your iPad or iPhone \
-         and docdrop shows it as a drive.",
+         and qdrive shows it as a drive.",
     );
-    let caption = wide("docdrop");
+    let caption = wide("qdrive");
     let r = unsafe {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
     };
@@ -137,9 +137,9 @@ pub fn open_drive(drive: char) {
     let _ = std::process::Command::new("explorer.exe").arg(format!("{drive}:\\")).spawn();
 }
 
-/// Whether this is the only docdrop-tray running for this user.
+/// Whether this is the only qdrive-tray running for this user.
 fn first_instance() -> bool {
-    let name = wide("Local\\docdrop-tray");
+    let name = wide("Local\\qdrive-tray");
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         // The handle stays open for the life of the process.
@@ -175,7 +175,7 @@ impl Menus {
                 let _ = menu.append(&info("Looking for devices…"));
             }
             Status::NotInstalled => {
-                let _ = menu.append(&info("docdrop needs Apple Devices (free)"));
+                let _ = menu.append(&info("qdrive needs Apple Devices (free)"));
                 let item = MenuItem::new("Get Apple Devices from the Microsoft Store…", true, None);
                 get_apple = Some(item.id().clone());
                 let _ = menu.append(&item);
@@ -235,7 +235,7 @@ impl Menus {
         let startup = CheckMenuItem::new("Start with Windows", true, settings::startup_enabled(), None);
         let edit = MenuItem::new("Edit settings…", true, None);
         let log = MenuItem::new("Show log", true, None);
-        let quit = MenuItem::new("Quit docdrop", true, None);
+        let quit = MenuItem::new("Quit qdrive", true, None);
         let _ = menu.append(&explorer);
         let _ = menu.append(&startup);
         let _ = menu.append(&edit);
@@ -259,10 +259,10 @@ impl Menus {
 
 fn tooltip(status: &Status) -> String {
     match status {
-        Status::Starting => "docdrop: looking for devices".into(),
-        Status::NotInstalled => "docdrop needs Apple Devices: click to get it".into(),
-        Status::NoService => "docdrop: Apple Devices isn't running".into(),
-        Status::Devices(d) if d.is_empty() => "docdrop: no iPad or iPhone connected".into(),
+        Status::Starting => "qdrive: looking for devices".into(),
+        Status::NotInstalled => "qdrive needs Apple Devices: click to get it".into(),
+        Status::NoService => "qdrive: Apple Devices isn't running".into(),
+        Status::Devices(d) if d.is_empty() => "qdrive: no iPad or iPhone connected".into(),
         Status::Devices(d) => {
             let lines: Vec<String> = d
                 .iter()
@@ -274,7 +274,7 @@ fn tooltip(status: &Status) -> String {
                     _ => d.label.clone(),
                 })
                 .collect();
-            let t = format!("docdrop\n{}", lines.join("\n"));
+            let t = format!("qdrive\n{}", lines.join("\n"));
             // The notification area cuts tooltips at 127 characters.
             t.chars().take(127).collect()
         }
@@ -296,21 +296,21 @@ fn main() {
         return;
     }
     open_log();
-    docdrop_mount::set_log(log);
-    log("docdrop started");
-    if let Err(e) = docdrop_mount::init() {
+    qdrive_mount::set_log(log);
+    log("qdrive started");
+    if let Err(e) = qdrive_mount::init() {
         log(&format!("{e:#}"));
         message_box(
-            "docdrop needs WinFsp, which lets it show the iPad as a drive.\n\n\
-             Install it from winfsp.dev (or run: winget install WinFsp.WinFsp), then start docdrop again.",
+            "qdrive needs WinFsp, which lets it show the iPad as a drive.\n\n\
+             Install it from winfsp.dev (or run: winget install WinFsp.WinFsp), then start qdrive again.",
         );
         return;
     }
     if let Err(e) = run(at_startup) {
         log(&format!("{e:#}"));
-        message_box(&format!("docdrop stopped: {e:#}"));
+        message_box(&format!("qdrive stopped: {e:#}"));
     }
-    log("docdrop quit");
+    log("qdrive quit");
 }
 
 fn run(at_startup: bool) -> anyhow::Result<()> {
@@ -340,7 +340,7 @@ fn run(at_startup: bool) -> anyhow::Result<()> {
         m
     };
 
-    if !at_startup && docdrop_core::apple_software() == docdrop_core::AppleSoftware::Missing {
+    if !at_startup && qdrive_core::apple_software() == qdrive_core::AppleSoftware::Missing {
         offer_apple_devices();
     }
 

@@ -1,5 +1,5 @@
-//! docdrop: copy files from Windows into an iPad / iPhone app's Documents folder over USB or
-//! Wi-Fi, and organize them there. See `docdrop help`.
+//! qdrive: copy files from Windows into an iPad / iPhone app's Documents folder over USB or
+//! Wi-Fi, and organize them there. See `qdrive help`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -7,26 +7,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use docdrop_core::{self as core, Device, Docs, Event, Link, human};
+use qdrive_core::{self as core, Device, Docs, Event, Link, human};
 
 const HELP: &str = "\
-docdrop: copy files into an iPad/iPhone app's Documents folder, over USB or Wi-Fi
+qdrive: copy files into an iPad/iPhone app's Documents folder, over USB or Wi-Fi
 
-  docdrop devices                     connected devices
-  docdrop apps                        apps that turn on file sharing
-  docdrop ls    [dir] [-r]            list a folder (-r: everything under it)
-  docdrop send  <file|folder>... [--to <dir>] [--overwrite]
+  qdrive devices                     connected devices
+  qdrive apps                        apps that turn on file sharing
+  qdrive ls    [dir] [-r]            list a folder (-r: everything under it)
+  qdrive send  <file|folder>... [--to <dir>] [--overwrite]
                                       copy files; a folder keeps its name
-  docdrop sync  <folder> [--to <dir>] [--delete] [--dry-run]
+  qdrive sync  <folder> [--to <dir>] [--delete] [--dry-run]
                                       mirror a folder's contents: send what's new or changed;
                                       --delete also removes what's no longer in the folder
-  docdrop get   <path>... [--to <pc-folder>]
+  qdrive get   <path>... [--to <pc-folder>]
                                       copy files or folders from the device to the PC
                                       (default: the current folder)
-  docdrop mkdir <dir>                 create a folder
-  docdrop mv    <from> <to>           rename or move
-  docdrop rm    <path>...             delete files or folders (asks first)
-  docdrop clean [dir]                 delete temp files left by an interrupted copy
+  qdrive mkdir <dir>                 create a folder
+  qdrive mv    <from> <to>           rename or move
+  qdrive rm    <path>...             delete files or folders (asks first)
+  qdrive clean [dir]                 delete temp files left by an interrupted copy
 
 Options:
   --app <name|bundle-id>   the app (required for ls, send, sync, mkdir, mv, rm, clean)
@@ -67,7 +67,7 @@ fn parse_args() -> Result<Args> {
             "--yes" | "-y" => a.yes = true,
             "-r" => a.recursive = true,
             "-h" | "--help" => a.rest.insert(0, "help".into()),
-            _ if s.starts_with("--") => bail!("unknown option {s} (see `docdrop help`)"),
+            _ if s.starts_with("--") => bail!("unknown option {s} (see `qdrive help`)"),
             _ => a.rest.push(s),
         }
     }
@@ -148,7 +148,7 @@ async fn run() -> Result<()> {
         }
         "send" => {
             if a.rest.len() < 2 {
-                bail!("usage: docdrop send <file|folder>... [--to <dir>] --app <app>");
+                bail!("usage: qdrive send <file|folder>... [--to <dir>] --app <app>");
             }
             let paths: Vec<PathBuf> = a.rest[1..].iter().map(PathBuf::from).collect();
             let jobs = core::plan_send(&paths, &a.to)?;
@@ -156,7 +156,7 @@ async fn run() -> Result<()> {
             copy(&mut docs, &jobs, a.overwrite).await
         }
         "sync" => {
-            let local = PathBuf::from(arg(1).context("usage: docdrop sync <folder> [--to <dir>] --app <app>")?);
+            let local = PathBuf::from(arg(1).context("usage: qdrive sync <folder> [--to <dir>] --app <app>")?);
             let mut docs = open_docs(&a).await?;
             let plan = core::plan_sync(&mut docs, &local, &a.to).await?;
             let bytes: u64 = plan.upload.iter().map(|j| j.size).sum();
@@ -198,7 +198,7 @@ async fn run() -> Result<()> {
         }
         "get" => {
             if a.rest.len() < 2 {
-                bail!("usage: docdrop get <path>... [--to <pc-folder>] --app <app>");
+                bail!("usage: qdrive get <path>... [--to <pc-folder>] --app <app>");
             }
             let dest = if a.to.is_empty() { std::env::current_dir()? } else { PathBuf::from(&a.to) };
             let mut docs = open_docs(&a).await?;
@@ -217,12 +217,12 @@ async fn run() -> Result<()> {
             Ok(())
         }
         "mkdir" => {
-            let dir = arg(1).context("usage: docdrop mkdir <dir> --app <app>")?;
+            let dir = arg(1).context("usage: qdrive mkdir <dir> --app <app>")?;
             open_docs(&a).await?.mkdir_all(dir).await
         }
         "mv" => {
             let (from, to) = (arg(1), arg(2));
-            let (Some(from), Some(to)) = (from, to) else { bail!("usage: docdrop mv <from> <to> --app <app>") };
+            let (Some(from), Some(to)) = (from, to) else { bail!("usage: qdrive mv <from> <to> --app <app>") };
             let mut docs = open_docs(&a).await?;
             // Moving into an existing folder keeps the name, like `mv`.
             let to = match docs.stat(to).await? {
@@ -235,7 +235,7 @@ async fn run() -> Result<()> {
         }
         "rm" => {
             if a.rest.len() < 2 {
-                bail!("usage: docdrop rm <path>... --app <app>");
+                bail!("usage: qdrive rm <path>... --app <app>");
             }
             let mut docs = open_docs(&a).await?;
             for p in &a.rest[1..] {
@@ -261,13 +261,13 @@ async fn run() -> Result<()> {
             println!("removed {n} leftover temp file(s)");
             Ok(())
         }
-        _ => bail!("unknown command {cmd:?} (see `docdrop help`)"),
+        _ => bail!("unknown command {cmd:?} (see `qdrive help`)"),
     }
 }
 
 /// The app's Documents, finding the app by bundle id or (case-insensitive) name.
 async fn open_docs(a: &Args) -> Result<Docs> {
-    let want = a.app.as_deref().context("which app? Pass --app <name|bundle-id> (see `docdrop apps`)")?;
+    let want = a.app.as_deref().context("which app? Pass --app <name|bundle-id> (see `qdrive apps`)")?;
     let dev = Device::open(a.udid.as_deref(), a.link).await?;
     let apps = dev.shared_apps().await?;
     let app = apps

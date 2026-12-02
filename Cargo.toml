@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/docdrop-core", "crates/docdrop", "crates/docdrop-mount"]
-# docdrop-mount needs WinFsp installed to build (its bindings find it through the registry).
+members = ["crates/qdrive-core", "crates/qdrive", "crates/qdrive-mount"]
+# qdrive-mount needs WinFsp installed to build (its bindings find it through the registry).
 
 [workspace.package]
 version = "0.1.0"
@@ -12,7 +12,7 @@ license = "MIT"
 anyhow = "1.0.105"
 idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "installation_proxy", "house_arrest", "afc", "ring"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "net", "signal"] }
-docdrop-core = { path = "crates/docdrop-core" }
+qdrive-core = { path = "crates/qdrive-core" }
 
 [profile.release]
 lto = "thin"

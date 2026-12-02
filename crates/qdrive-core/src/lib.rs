@@ -1,4 +1,4 @@
-//! docdrop-core: put files into an iOS / iPadOS app's Documents folder (the "File Sharing"
+//! qdrive-core: put files into an iOS / iPadOS app's Documents folder (the "File Sharing"
 //! folder that Apple Devices shows) from Windows, over USB or Wi-Fi.
 //!
 //! It talks to Apple's own device service (usbmuxd, 127.0.0.1:27015 on Windows, installed with
@@ -28,12 +28,12 @@ pub use idevice;
 
 pub mod fd;
 
-const LABEL: &str = "docdrop";
+const LABEL: &str = "qdrive";
 const DOCS: &str = "/Documents";
 /// How much a copy sends or fetches at a time (as several packets in flight).
 const BURST: usize = 8 * 1024 * 1024;
 /// Suffix of the hidden temp name a file is written under before it's renamed into place.
-pub const PART_SUFFIX: &str = ".docdrop-part";
+pub const PART_SUFFIX: &str = ".qdrive-part";
 /// Windows / macOS clutter that never gets sent.
 const JUNK: [&str; 3] = ["thumbs.db", "desktop.ini", ".ds_store"];
 
@@ -42,7 +42,7 @@ const JUNK: [&str; 3] = ["thumbs.db", "desktop.ini", ".ds_store"];
 // ---------------------------------------------------------------------------------------------
 
 /// The Microsoft Store page of Apple Devices, the free app that brings Apple's USB driver and
-/// device service. docdrop can't reach a device without it (or iTunes).
+/// device service. qdrive can't reach a device without it (or iTunes).
 pub const APPLE_DEVICES_STORE: &str = "ms-windows-store://pdp/?productid=9NP83LWLPZ9K";
 
 /// Which of Apple's apps that bring the device service is installed.
@@ -93,7 +93,7 @@ pub fn apple_software() -> AppleSoftware {
     };
     // Debug builds only: lets the not-installed path be tested on a PC that has it.
     #[cfg(debug_assertions)]
-    if std::env::var_os("DOCDROP_PRETEND_NO_APPLE").is_some() {
+    if std::env::var_os("QDRIVE_PRETEND_NO_APPLE").is_some() {
         return AppleSoftware::Missing;
     }
     if has_package("AppleInc.AppleDevices_nzyj5cx40ttqa") {
@@ -119,7 +119,7 @@ pub struct NotInstalled;
 impl std::fmt::Display for NotInstalled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "Apple Devices isn't installed. docdrop needs it for Apple's USB driver: get it free \
+            "Apple Devices isn't installed. qdrive needs it for Apple's USB driver: get it free \
              from the Microsoft Store (search \"Apple Devices\"), then open it once.",
         )
     }
@@ -378,7 +378,7 @@ impl Docs {
         Ok((i.total_bytes as u64, i.free_bytes as u64))
     }
 
-    /// What's in a folder, folders first, then by name. Hides docdrop's temp files.
+    /// What's in a folder, folders first, then by name. Hides qdrive's temp files.
     pub async fn list(&mut self, dir: &str) -> Result<Vec<Entry>> {
         let base = abs(dir)?;
         let names = self.afc.list_dir(base.clone()).await.with_context(|| format!("list {dir:?}"))?;

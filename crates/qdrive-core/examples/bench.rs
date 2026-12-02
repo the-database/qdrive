@@ -1,18 +1,18 @@
-//! Raw AFC throughput to a device, to find what the link can do and what docdrop's way of
-//! talking to it costs. Writes and reads a scratch file in an app's Documents/docdrop-bench
+//! Raw AFC throughput to a device, to find what the link can do and what qdrive's way of
+//! talking to it costs. Writes and reads a scratch file in an app's Documents/qdrive-bench
 //! (deleted afterwards).
 //!
-//!   cargo run --release -p docdrop-core --example bench -- <app bundle id or name> [MB] [wifi]
+//!   cargo run --release -p qdrive-core --example bench -- <app bundle id or name> [MB] [wifi]
 
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use docdrop_core::idevice::afc::opcode::{AfcFopenMode, AfcOpcode};
-use docdrop_core::idevice::afc::packet::{AfcPacket, AfcPacketHeader};
-use docdrop_core::idevice::afc::{AfcClient, MAGIC};
-use docdrop_core::{Device, Docs, Link, fd};
+use qdrive_core::idevice::afc::opcode::{AfcFopenMode, AfcOpcode};
+use qdrive_core::idevice::afc::packet::{AfcPacket, AfcPacketHeader};
+use qdrive_core::idevice::afc::{AfcClient, MAGIC};
+use qdrive_core::{Device, Docs, Link, fd};
 
-const DIR: &str = "/Documents/docdrop-bench";
+const DIR: &str = "/Documents/qdrive-bench";
 
 /// Sends AFC packets without waiting for each reply, numbering them itself.
 struct Raw {
@@ -157,7 +157,7 @@ writes in bursts (each burst waits for all its replies before the next)");
         docs.raw().remove_all(DIR).await?;
         return Ok(());
     }
-    let size = docs.stat("docdrop-bench/w.bin").await?.map(|e| e.size).unwrap_or(0);
+    let size = docs.stat("qdrive-bench/w.bin").await?.map(|e| e.size).unwrap_or(0);
     if size as usize != total {
         bail!("written file is {size} bytes, expected {total}");
     }

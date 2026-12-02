@@ -87,7 +87,7 @@ impl UsbLink {
 pub fn link(udid: &str) -> Option<UsbLink> {
     // Debug builds only: lets the warning be tested without a USB 2 cable.
     #[cfg(debug_assertions)]
-    if std::env::var_os("DOCDROP_PRETEND_USB2").is_some() {
+    if std::env::var_os("QDRIVE_PRETEND_USB2").is_some() {
         return Some(UsbLink { supports_usb3: true, runs_usb3: false, runs_10g: false });
     }
     let node = find_device(udid)?;

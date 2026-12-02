@@ -1,5 +1,5 @@
 [package]
-name = "docdrop-mount"
+name = "qdrive-mount"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,17 +8,17 @@ license.workspace = true
 path = "src/lib.rs"
 
 [[bin]]
-name = "docdrop-mount"
+name = "qdrive-mount"
 path = "src/main.rs"
 
 [[bin]]
-name = "docdrop-tray"
+name = "qdrive-tray"
 path = "src/tray/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
-docdrop-core.workspace = true
+qdrive-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winfsp_wrs = "0.4.1"

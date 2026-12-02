@@ -1,14 +1,14 @@
-//! Settings: a plain INI file in %APPDATA%\docdrop that the tray menu writes and people can edit,
+//! Settings: a plain INI file in %APPDATA%\qdrive that the tray menu writes and people can edit,
 //! plus the "start with Windows" entry, which lives in the registry's Run key.
 
 use std::path::PathBuf;
 
-use docdrop_mount::Link;
+use qdrive_mount::Link;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub link: Link,
-    /// Preferred drive letter; the next free one from Z: when unset or taken.
+    /// Preferred drive letter (Q: by default); the next free one from Z: when unset or taken.
     pub drive: Option<char>,
     /// Mount just this app's Documents at the root instead of a folder per app.
     pub app: Option<String>,
@@ -17,17 +17,17 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { link: Link::Auto, drive: None, app: None, open_explorer: true }
+        Settings { link: Link::Auto, drive: Some('Q'), app: None, open_explorer: true }
     }
 }
 
 pub fn dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("docdrop")
+    base.join("qdrive")
 }
 
 pub fn path() -> PathBuf {
-    dir().join("docdrop.ini")
+    dir().join("qdrive.ini")
 }
 
 /// Reads the settings file, forgiving about case, spacing, quotes and unknown lines. Writes a
@@ -75,12 +75,12 @@ pub fn save(s: &Settings) {
         Link::Wifi => "wifi",
     };
     let text = format!(
-        "; docdrop settings. The tray menu changes these too.\n\
+        "; qdrive settings. The tray menu changes these too.\n\
          \n\
          ; How to reach the iPad or iPhone: auto (USB when plugged in, else Wi-Fi), usb or wifi\n\
          connect = {link}\n\
          \n\
-         ; Drive letter to use when it's free, like Q. Empty: the next free letter from Z.\n\
+         ; Drive letter to use when it's free. Empty, or taken: the next free letter from Z.\n\
          drive = {}\n\
          \n\
          ; Open the drive in Explorer when a device connects: yes or no\n\
@@ -107,7 +107,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "docdrop";
+const RUN_NAME: &str = "qdrive";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -161,7 +161,7 @@ fn drive_key(letter: char) -> String {
     format!(r"Software\Classes\Applications\Explorer.exe\Drives\{letter}")
 }
 
-/// Shows docdrop's icon on drive `letter` in Explorer, or stops showing it.
+/// Shows qdrive's icon on drive `letter` in Explorer, or stops showing it.
 pub fn drive_icon(letter: char, on: bool) {
     let key = drive_key(letter);
     unsafe {
@@ -178,7 +178,7 @@ pub fn drive_icon(letter: char, on: bool) {
     }
 }
 
-/// Removes drive icons left behind by a docdrop that didn't get to clean up.
+/// Removes drive icons left behind by a qdrive that didn't get to clean up.
 pub fn clear_drive_icons() {
     for letter in 'D'..='Z' {
         let k = wide(&format!(r"{}\DefaultIcon", drive_key(letter)));
@@ -197,7 +197,9 @@ pub fn clear_drive_icons() {
         };
         if ok {
             let v = String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]);
-            if v.to_ascii_lowercase().contains("docdrop-tray.exe") {
+            // qdrive was called docdrop before: its icons count too.
+            let v = v.to_ascii_lowercase();
+            if v.contains("qdrive-tray.exe") || v.contains("docdrop-tray.exe") {
                 drive_icon(letter, false);
             }
         }

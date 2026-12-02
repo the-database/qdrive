@@ -1,13 +1,13 @@
-//! docdrop-mount: an iPad or iPhone as a drive letter in Explorer, from a console.
+//! qdrive-mount: an iPad or iPhone as a drive letter in Explorer, from a console.
 //!
-//!   docdrop-mount [--app <name|bundle-id>] [--usb|--wifi] [--udid <udid>] [Y:]
+//!   qdrive-mount [--app <name|bundle-id>] [--usb|--wifi] [--udid <udid>] [Y:]
 //!
 //! The drive's root has a folder per app that turns on file sharing; `--app` mounts just that
-//! app's Documents at the root instead. Ctrl+C unmounts. (docdrop-tray does this on its own when
+//! app's Documents at the root instead. Ctrl+C unmounts. (qdrive-tray does this on its own when
 //! a device is plugged in.)
 
 use anyhow::{Context, Result, bail};
-use docdrop_mount::{Device, Link};
+use qdrive_mount::{Device, Link};
 
 fn main() {
     if let Err(e) = run() {
@@ -29,7 +29,7 @@ fn run() -> Result<()> {
             "--usb" => link = Link::Usb,
             "--wifi" => link = Link::Wifi,
             "-h" | "--help" => {
-                println!("docdrop-mount [--app <name|bundle-id>] [--usb|--wifi] [--udid <udid>] [Y:]");
+                println!("qdrive-mount [--app <name|bundle-id>] [--usb|--wifi] [--udid <udid>] [Y:]");
                 return Ok(());
             }
             d if d.len() == 2 && d.ends_with(':') && d.as_bytes()[0].is_ascii_alphabetic() => {
@@ -39,13 +39,13 @@ fn run() -> Result<()> {
         }
     }
 
-    docdrop_mount::init()?;
+    qdrive_mount::init()?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let device = rt.block_on(async {
-        docdrop_core::ensure_service(true).await?;
+        qdrive_core::ensure_service(true).await?;
         Device::open(udid.as_deref(), link).await
     })?;
-    let m = docdrop_mount::mount(device, app.as_deref(), drive)?;
+    let m = qdrive_mount::mount(device, app.as_deref(), drive)?;
     println!(
         "Mounted {} ({}) over {} at {}:. Ctrl+C to unmount.",
         m.label,

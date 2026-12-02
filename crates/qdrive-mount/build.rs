@@ -3,7 +3,7 @@
 // is delay-loaded: it lives in WinFsp's install folder, not on PATH, and `winfsp_wrs::init()`
 // loads it from there before the first WinFsp call.
 //
-// The exes also get docdrop's icon and version details (assets/docdrop.rc).
+// The exes also get qdrive's icon and version details (assets/qdrive.rc).
 fn main() {
     let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("winfsp-lib");
     println!("cargo:rustc-link-search=native={}", dir.display());
@@ -18,8 +18,8 @@ fn main() {
             format!("VER_MINOR={}", v("CARGO_PKG_VERSION_MINOR")),
             format!("VER_PATCH={}", v("CARGO_PKG_VERSION_PATCH")),
         ];
-        println!("cargo:rerun-if-changed=assets/docdrop.rc");
-        println!("cargo:rerun-if-changed=assets/docdrop.ico");
-        embed_resource::compile("assets/docdrop.rc", macros).manifest_optional().unwrap();
+        println!("cargo:rerun-if-changed=assets/qdrive.rc");
+        println!("cargo:rerun-if-changed=assets/qdrive.ico");
+        embed_resource::compile("assets/qdrive.rc", macros).manifest_optional().unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! docdrop-mount: an iPad or iPhone as a drive letter in Explorer, through WinFsp.
+//! qdrive-mount: an iPad or iPhone as a drive letter in Explorer, through WinFsp.
 //! The drive's root has a folder per app that turns on file sharing (like "On My iPad" in the
 //! Files app); each is that app's Documents folder. Every Windows file operation maps onto the
 //! device's AFC file service (the same thing `ifuse` does on Linux).
@@ -15,12 +15,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-pub use docdrop_core::{Device, Link};
-use docdrop_core::fd::{self, Fd};
-use docdrop_core::idevice::afc::AfcClient;
-use docdrop_core::idevice::afc::errors::AfcError;
-use docdrop_core::idevice::afc::opcode::AfcFopenMode;
-use docdrop_core::{self as core, Docs, Entry, PART_SUFFIX, join};
+pub use qdrive_core::{Device, Link};
+use qdrive_core::fd::{self, Fd};
+use qdrive_core::idevice::afc::AfcClient;
+use qdrive_core::idevice::afc::errors::AfcError;
+use qdrive_core::idevice::afc::opcode::AfcFopenMode;
+use qdrive_core::{self as core, Docs, Entry, PART_SUFFIX, join};
 use winfsp_wrs::*;
 
 const CACHE_TTL: Duration = Duration::from_secs(1);
@@ -78,11 +78,11 @@ pub fn set_log(f: impl Fn(&str) + Send + Sync + 'static) {
     let _ = LOG.set(Box::new(f));
 }
 
-/// Logs each open, create, cleanup and close when DOCDROP_DEBUG is set.
+/// Logs each open, create, cleanup and close when QDRIVE_DEBUG is set.
 fn debug(msg: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("DOCDROP_DEBUG").is_some()) {
+    if *ON.get_or_init(|| std::env::var_os("QDRIVE_DEBUG").is_some()) {
         let ms = START.get_or_init(Instant::now).elapsed().as_millis();
         log(&format!("{ms:>7} {}", msg()));
     }
@@ -211,7 +211,7 @@ pub fn mount(device: Device, app: Option<&str>, drive: Option<char>) -> Result<M
         // Cleanup for every handle, not just ones that changed the file: a new file moves into
         // place when its last handle goes, including ones opened only to set its time.
         .set_post_cleanup_when_modified_only(false);
-    let _ = vp.set_file_system_name(&U16CString::from_str("docdrop").unwrap());
+    let _ = vp.set_file_system_name(&U16CString::from_str("qdrive").unwrap());
     let params = Params { volume_params: vp, ..Default::default() };
 
     let mountpoint = U16CString::from_str(format!("{letter}:")).unwrap();
@@ -255,7 +255,7 @@ fn app_dirs(apps: &[core::App]) -> Vec<AppDir> {
 }
 
 fn afc_err(e: AfcError) -> anyhow::Error {
-    anyhow::Error::from(docdrop_core::idevice::IdeviceError::Afc(e))
+    anyhow::Error::from(qdrive_core::idevice::IdeviceError::Afc(e))
 }
 
 // ---- connections ------------------------------------------------------------------------------

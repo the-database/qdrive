@@ -1,7 +1,7 @@
-//! Writes `assets/docdrop.ico` from the icon drawing in `src/tray/draw.rs`: the exe's icon (and
+//! Writes `assets/qdrive.ico` from the icon drawing in `src/tray/draw.rs`: the exe's icon (and
 //! the installer's and the drive's), in the sizes Windows asks for.
 //!
-//!   cargo run -p docdrop-mount --example make-icon
+//!   cargo run -p qdrive-mount --example make-icon
 
 #[path = "../src/tray/draw.rs"]
 mod draw;
@@ -51,7 +51,7 @@ fn main() {
     for (_, data) in &images {
         ico.extend_from_slice(data);
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("docdrop.ico");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("qdrive.ico");
     std::fs::write(&path, ico).expect("couldn't write the icon");
     println!("wrote {}", path.display());
 }

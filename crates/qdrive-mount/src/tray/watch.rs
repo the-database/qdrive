@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use docdrop_core::DeviceEntry;
-use docdrop_mount::{Device, Link, Mount};
+use qdrive_core::DeviceEntry;
+use qdrive_mount::{Device, Link, Mount};
 
 use crate::settings::{self, Settings};
 
@@ -16,7 +16,7 @@ const POLL: Duration = Duration::from_secs(2);
 /// After a device fails to mount, wait this long before trying it again.
 const RETRY: Duration = Duration::from_secs(5);
 
-/// A mounted device; its drive shows docdrop's icon while it's mounted.
+/// A mounted device; its drive shows qdrive's icon while it's mounted.
 struct Mounted {
     m: Mount,
     /// Connected by USB at USB 2 speed though it supports USB 3: its cable or port holds it back.
@@ -141,11 +141,11 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
                 failed.clear();
             }
             Ok(Cmd::StartService) => {
-                let installed = docdrop_core::apple_software() != docdrop_core::AppleSoftware::Missing;
-                if installed && !rt.block_on(docdrop_core::service_running()) {
+                let installed = qdrive_core::apple_software() != qdrive_core::AppleSoftware::Missing;
+                if installed && !rt.block_on(qdrive_core::service_running()) {
                     crate::log("starting Apple Devices");
                     send(&status, &wake, &mut last, Status::Starting);
-                    if let Err(e) = rt.block_on(docdrop_core::ensure_service(true)) {
+                    if let Err(e) = rt.block_on(qdrive_core::ensure_service(true)) {
                         crate::log(&format!("couldn't start Apple Devices: {e:#}"));
                     }
                 }
@@ -153,20 +153,20 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
             Err(RecvTimeoutError::Timeout) => {}
         }
 
-        let devs = match rt.block_on(docdrop_core::devices()) {
+        let devs = match rt.block_on(qdrive_core::devices()) {
             Ok(d) => d,
             Err(_) => {
                 if !mounts.is_empty() {
                     crate::log("Apple's device service stopped: unmounting");
                     mounts.clear();
                 }
-                let missing = docdrop_core::apple_software() == docdrop_core::AppleSoftware::Missing;
+                let missing = qdrive_core::apple_software() == qdrive_core::AppleSoftware::Missing;
                 if !missing && last == Some(Status::NotInstalled) {
                     // Just installed: open it once, which starts its device service (it starts
                     // by itself at sign-in from then on).
                     crate::log("Apple Devices was installed: starting it");
                     send(&status, &wake, &mut last, Status::Starting);
-                    if let Err(e) = rt.block_on(docdrop_core::ensure_service(true)) {
+                    if let Err(e) = rt.block_on(qdrive_core::ensure_service(true)) {
                         crate::log(&format!("couldn't start Apple Devices: {e:#}"));
                     }
                     continue;
@@ -258,10 +258,10 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, status: Sender<Status>, wake: 
 
 fn try_mount(rt: &tokio::runtime::Runtime, d: &DeviceEntry, s: &Settings) -> anyhow::Result<Mounted> {
     let device = rt.block_on(Device::open(Some(&d.udid), s.link))?;
-    let drive = docdrop_mount::free_drive(s.drive).ok_or_else(|| anyhow::anyhow!("no free drive letter"))?;
+    let drive = qdrive_mount::free_drive(s.drive).ok_or_else(|| anyhow::anyhow!("no free drive letter"))?;
     // The icon is set first so Explorer shows it from the moment the drive appears.
     settings::drive_icon(drive, true);
-    match docdrop_mount::mount(device, s.app.as_deref(), Some(drive)) {
+    match qdrive_mount::mount(device, s.app.as_deref(), Some(drive)) {
         Ok(m) => {
             let link = if m.via_wifi { None } else { crate::usb::link(&m.udid) };
             let slow_usb = link.as_ref().is_some_and(|l| l.supports_usb3 && !l.runs_usb3);

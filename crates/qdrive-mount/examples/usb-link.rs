@@ -1,14 +1,14 @@
-//! Prints each connected device's USB link as docdrop-tray sees it: whether the device supports
+//! Prints each connected device's USB link as qdrive-tray sees it: whether the device supports
 //! USB 3 and whether it's running at it.
 //!
-//!   cargo run -p docdrop-mount --example usb-link
+//!   cargo run -p qdrive-mount --example usb-link
 
 #[path = "../src/tray/usb.rs"]
 mod usb;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let devs = docdrop_core::devices().await.unwrap_or_default();
+    let devs = qdrive_core::devices().await.unwrap_or_default();
     if devs.is_empty() {
         println!("no devices");
     }

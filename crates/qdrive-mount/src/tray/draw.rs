@@ -1,7 +1,7 @@
-//! docdrop's icon, drawn in code at any size: a tablet, gray when nothing is mounted and blue
+//! qdrive's icon, drawn in code at any size: a tablet, gray when nothing is mounted and blue
 //! with a drop arrow when a device is. Shapes are laid out on a 32-unit grid.
 //!
-//! Used by the tray, and by `examples/make-icon.rs` to write `assets/docdrop.ico`.
+//! Used by the tray, and by `examples/make-icon.rs` to write `assets/qdrive.ico`.
 
 /// Samples per pixel side, for smooth edges.
 const SS: usize = 4;
