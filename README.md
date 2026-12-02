@@ -35,7 +35,8 @@ docdrop sits in the notification area. Click its icon to open the drive; right-c
 - Files land in an app only once they're fully copied, so an app never sees half a file.
 - Copied files keep their original dates. Windows clutter (`Thumbs.db`, `desktop.ini`) stays behind.
 - Over Wi-Fi: turn on **Show this iPad when on Wi-Fi** in Apple Devices once, with the cable in.
-  docdrop then connects over Wi-Fi when the cable is out.
+  docdrop then connects over Wi-Fi when the cable is out. It's handy for a few files but much
+  slower (about 5 MB/s, against 70–100 over USB 3) and can drop out, so plug in for big copies.
 - Settings live in `%APPDATA%\docdrop\docdrop.ini` (drive letter, USB or Wi-Fi, and more). The
   tray menu has **Edit settings…**.
 

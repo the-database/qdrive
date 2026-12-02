@@ -75,6 +75,8 @@ fn message_box(text: &str) {
 
 /// Shown under a device that's held back by its cable or port.
 const SLOW_USB_SHORT: &str = "USB 2 speed: a USB 3 cable or port copies 2\u{2013}3\u{d7} faster";
+/// Shown under a device connected over Wi-Fi: about 5 MB/s, against ~90 over USB 3.
+const SLOW_WIFI_SHORT: &str = "Wi-Fi is slow: plug in USB for big copies";
 
 /// Devices already told about their slow connection (one UDID a line), so it's said once.
 fn warned_path() -> PathBuf {
@@ -207,6 +209,9 @@ impl Menus {
                             if d.slow_usb {
                                 let _ = menu.append(&info(SLOW_USB_SHORT));
                             }
+                            if d.wifi {
+                                let _ = menu.append(&info(SLOW_WIFI_SHORT));
+                            }
                         }
                         (None, Some(p)) => {
                             let _ = menu.append(&info(&format!("{}: {p}", d.label)));
@@ -263,6 +268,7 @@ fn tooltip(status: &Status) -> String {
                 .iter()
                 .map(|d| match (d.drive, &d.problem) {
                     (Some(c), _) if d.slow_usb => format!("{} on {c}: over USB 2 (try a USB 3 cable)", d.label),
+                    (Some(c), _) if d.wifi => format!("{} on {c}: over Wi-Fi (slow: plug in USB for big copies)", d.label),
                     (Some(c), _) => format!("{} on {c}: over {}", d.label, d.how),
                     (None, Some(p)) => format!("{}: {p}", d.label),
                     _ => d.label.clone(),
